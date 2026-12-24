@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import crypto from "node:crypto";
-import { amount, clock, countdown } from "../glasses/view.js";
+import { amount, clock } from "../glasses/view.js";
 
 const MAX_ITEMS = 50;
 const MAX_POINTS = 40;
@@ -76,10 +76,12 @@ const KINDS = {
     return { items };
   },
   stat: (r) => ({ value: need(line(r.value, 16), "value"), unit: line(r.unit, 24), detail: line(r.detail, 80) }),
-  timer(r, now) {
-    const minutes = Number(r.minutes);
-    if (!(minutes > 0 && minutes <= 24 * 60)) throw new Error("minutes must be between 0 and 1440");
-    return { startedAt: now, endsAt: now + minutes * 60_000 };
+  review(r) {
+    const lines = (v, what) => (v ?? []).map((t, i) => need(line(t, 160), `${what} ${i + 1}`));
+    const [needs, rest] = [lines(r.needs, "needs item"), lines(r.rest, "rest item")];
+    if (!needs.length && !rest.length) throw new Error("a review needs at least one item");
+    if (needs.length + rest.length > MAX_ITEMS) throw new Error(`at most ${MAX_ITEMS} items`);
+    return { needs, rest };
   },
   stats: (r) => {
     const stats = list(r.stats, "stats", 4).map((s, i) => ({
@@ -168,7 +170,11 @@ const TEXT = {
   text: (s) => [s.body],
   list: (s) => s.items.map((it, i) => `${i + 1}. ${it.done === undefined ? "" : it.done ? "[x] " : "[ ] "}${it.text}`),
   stat: (s) => [[s.value, s.unit].filter(Boolean).join(" "), s.detail],
-  timer: (s) => [`${countdown(s.endsAt, Date.now())} left`],
+  review: (s) => [
+    ...s.needs.map((t, i) => `${i + 1}. ${t}`),
+    s.rest.length && "Already handled or just to know:",
+    ...s.rest.map((t, i) => `${s.needs.length + i + 1}. ${t}`),
+  ],
   chart: (s) => [
     s.value, s.detail, s.points?.map((p) => `${p.label} ${amount(p.value, s.unit)}`.trim()).join(", "),
     ...(s.series ?? []).map(({ name, values }) => `${name}: ${values.map((v, i) => `${s.labels[i]} ${amount(v, s.unit)}`.trim()).join(", ")}`),

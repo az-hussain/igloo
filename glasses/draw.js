@@ -1,6 +1,6 @@
 /** Draws the picture screens on a canvas and cuts them into the tiles the lens accepts. */
 
-import { homeView, dayLine, agendaPage, stepOf, confirmPage, countdown, clock } from "./view.js";
+import { homeView, dayLine, agendaPage, stepOf, confirmPage, clock } from "./view.js";
 import { canvas, c, W, H, TONE, LEFT, RIGHT, text, line, block, wrap, fit } from "./ink.js";
 import { drawStat, drawStats, drawChart, drawGoal } from "./charts.js";
 
@@ -42,7 +42,7 @@ function drawBar({ fuse, fuseEnd, blocks, caption }, y) {
 function drawHome(home, now) {
   const v = homeView(home, now);
   const crowded = v.tasks.shown.length > 0;
-  if (v.time) text(v.time, RIGHT, 26, 20, 1, { align: "right" });
+  if (v.time) topRight(v.time, 20, 1);
   text(v.hero, LEFT - 2, 98, 78, 2, { max: crowded ? 290 : 540 });
   text(v.label, LEFT, 132, 25, v.urgent ? 2 : 1, { max: crowded ? 290 : 540 });
   let row = 0;
@@ -57,8 +57,20 @@ function drawHome(home, now) {
   if (v.bar) drawBar(v.bar, 178);
 }
 
-/** Two minutes out: nothing else on screen, and the bar blinks at first. */
-function drawAlert({ title, start }, now, blink) {
+/** Words in the top right corner; whatever comes next goes to their left. */
+let corner = RIGHT;
+function topRight(s, size, tone) {
+  corner -= text(s, corner, 26, size, tone, { align: "right" }) + 22;
+}
+
+/** Nothing else on screen, and the bar blinks at first. */
+function drawAlert({ kind, title, start }, now, blink) {
+  if (kind === "timer") {
+    text("Done", LEFT - 2, 88, 78, 2);
+    text(title, LEFT, 144, 40, 2, { max: 540 });
+    if (!blink) block(LEFT, 184, RIGHT - LEFT, 12, 2);
+    return;
+  }
   const s = Math.max(0, Math.ceil((start - now) / 1000));
   text(s > 60 ? "2 min" : s ? "1 min" : "Now", LEFT - 2, 88, 78, 2);
   text(title, LEFT, 144, 40, 2, { max: 540 });
@@ -66,18 +78,10 @@ function drawAlert({ title, start }, now, blink) {
   if (!blink) block(LEFT, 184, (RIGHT - LEFT) * Math.max(0.02, Math.min(1, (start - now) / 120_000)), 12, 2);
 }
 
-function drawTimer(s, now) {
-  text(now < s.endsAt ? s.title : `${s.title} is done`, LEFT, 28, 21, 1, { max: 540 });
-  text(countdown(s.endsAt, now), LEFT - 2, 130, 92, 2);
-  const left = Math.max(0, Math.min(1, (s.endsAt - now) / (s.endsAt - s.startedAt || 1)));
-  line([[LEFT, 176], [RIGHT, 176]], 0, 1.5);
-  if (left) block(LEFT, 173, (RIGHT - LEFT) * left, 6, 1);
-}
-
 function drawAgenda(s, now) {
   const { next, pages, page, from, rows } = agendaPage(s, now);
-  text(s.title, LEFT, 26, 21, 1, { max: 460 });
-  if (pages > 1) text(`${page + 1}/${pages}`, RIGHT, 26, 20, 1, { align: "right" });
+  text(s.title, LEFT, 26, 21, 1, { max: 280 });
+  if (pages > 1) topRight(`${page + 1}/${pages}`, 20, 1);
   drawDay(dayLine(s.events, now, 544, s.events[0].start), 56);
   rows.forEach((e, i) => {
     const tone = e.end <= now ? 0 : from + i === next ? 2 : 1;
@@ -88,8 +92,8 @@ function drawAgenda(s, now) {
 
 function drawSteps(s) {
   const { at, of, now, next } = stepOf(s);
-  text(s.title, LEFT, 26, 21, 1, { max: 440 });
-  text(`${at + 1} of ${of}`, RIGHT, 26, 20, 1, { align: "right" });
+  text(s.title, LEFT, 26, 21, 1, { max: 260 });
+  topRight(`${at + 1} of ${of}`, 20, 1);
   const slot = (RIGHT - LEFT) / of;
   const gap = Math.min(6, slot / 4);
   for (let i = 0; i < of; i++) block(LEFT + i * slot, 42, slot - gap, 5, i < at ? 1 : i === at ? 2 : 0, 2);
@@ -119,18 +123,23 @@ function drawPair({ left, right }) {
 
 const DRAW = {
   stat: drawStat, stats: drawStats, chart: drawChart, goal: drawGoal, pair: drawPair,
-  timer: drawTimer, agenda: drawAgenda, steps: drawSteps, confirm: drawConfirm,
+  agenda: drawAgenda, steps: drawSteps, confirm: drawConfirm,
 };
 
+/** Screens with room in the top right corner for a timer; on the rest it goes on the strip. */
+export const hasCorner = (showing, screen) => showing === "home" || ["steps", "agenda"].includes(screen?.kind);
+
 /** @returns four { key, png } tiles; the key says whether a tile changed */
-export async function tiles({ showing, screen, home, picture, alert, blink }, now) {
+export async function tiles({ showing, screen, home, picture, alert, blink, timer }, now) {
+  corner = RIGHT;
   c.fillStyle = "#000";
   c.fillRect(0, 0, W, H);
   if (alert) drawAlert(alert, now, blink);
   else if (showing === "home") drawHome(home, now);
   else if (screen.kind === "html") picture && c.drawImage(picture, 0, 0, W, H);
-  else if (["timer", "agenda"].includes(screen.kind)) DRAW[screen.kind](screen, now);
+  else if (screen.kind === "agenda") DRAW[screen.kind](screen, now);
   else DRAW[screen.kind](screen);
+  if (timer && !alert) topRight(timer, 20, 2);
   const out = [];
   for (const [x, y] of TILES) {
     const tile = document.createElement("canvas");

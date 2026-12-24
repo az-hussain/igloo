@@ -10,7 +10,7 @@ Served by the daemon (`daemon/glasses.js`) on `127.0.0.1:8790`. No build step.
 **"Hey Even"**: enter the URL and token as a Custom Agent in the Even app.
 
 **Lens app**: `npx @evenrealities/evenhub-cli qr --url "<app address>"`, then Scan QR
-in the Even Hub tab. It's voice only: tap or hold to talk, double-tap to stop or exit.
+in the Even Hub tab. It's voice only.
 QR installs stop when the phone locks; a Beta build is the next step for all-day use.
 
 **Home** shows time to the next meeting, a bar that burns down to it with later meetings
@@ -19,17 +19,36 @@ straight from Superhuman (`igloo superhuman` to sign in; no Claude involved). Fo
 `tasksDir` in `.claude/glasses.json` to a folder of `YYYY-MM.md` files with `### YYYY-MM-DD` headings; only today's
 heading counts, top task first.
 
-**Two minutes before a meeting** the lens lights up with it, whatever was showing. If the app
-doesn't confirm that within 10 seconds, the owner gets a text (`"remind": false` turns that off).
+**Touch**: tap to talk, tap again to send. A tap also clears a meeting or timer covering the lens.
+Hold to talk with pauses as long as you like. Double-tap always puts the lens to sleep. Swipe turns pages.
+
+**Alerts** follow fixed rules, no Claude involved, and are kept in `daemon/glasses-alerts.json`:
+
+| Level | What | Behaviour |
+| --- | --- | --- |
+| Takes over | a meeting in two minutes, a finished timer | covers the lens until tapped |
+| Needs you | an agent stuck on a question | lights the lens, stays on home until handled or cleared |
+| Just so you know | reviews, finished jobs | waits for the next look up, goes once seen for 3 seconds |
+
+If the app doesn't confirm a takeover within 10 seconds, the owner gets a text (`"remind": false` turns that off).
+
+**Coding agents** raise alerts through `scripts/glasses-alert.js`, a Claude Code hook. It reads
+`~/.config/igloo-glasses.json` (`{ "url": "http://127.0.0.1:8790", "token": <alertToken> }`).
 
 **Sleep**: each screen stays lit for a time the agent picks, then the lens goes blank.
 Looking up brings back the last screen for 5 minutes, or until it's finished if the agent
 marked it `ongoing`; after that, home.
 
-**Handled without the agent**: "go home", "hide this", "keep this up", "more", "back".
+**Handled without the agent**: "go home", "hide this", "keep this up", "more", "back",
+"show alerts", "clear 2", "clear all", "what did I miss", "stop the timer", "show the review".
 
-**Conversation**: tap or hold briefly and talk. It sends when you
-pause, answers, then listens again for 10 seconds. Quiet, "that's all" or a double-tap ends it.
+**Conversation**: it sends after a 1.5 second pause, answers, then listens again for 10 seconds. Keep
+talking after it sends and the rest joins the same request. Quiet, "that's all" or a double-tap ends it.
+A circle on the lens always means the mic is on. Work longer than 15 seconds goes on with the lens
+dark, and the answer lights it.
+
+**iPhone Action button**: `igloo glasses --url` prints an address for a one-step Shortcut ("Get Contents
+of URL"). Press to talk, press again to send.
 
 **Voice inside the app** needs whisper.cpp and a model:
 
@@ -39,6 +58,8 @@ A quick tunnel gets a new address each time it starts; use a named tunnel to kee
 
 ## Battery
 
-The app reports the battery level whenever it changes, and every five minutes, to `daemon/battery.log` in the agent's home. Each line has the seconds since the last one that the app ran (`allS`), the lens was lit (`litS`), the mic was on (`micS`) and tilt was read (`tiltS`). Say "turn off look up" or "turn on look up" to compare.
+The app reports the battery level whenever it changes, and every five minutes, to `daemon/battery.log` in the agent's home. Each line has the seconds since the last one that the app ran (`allS`), the lens was lit (`litS`), the mic was on (`micS`) and tilt was read (`tiltS`), and how many readings came in (`reads`). `still` is 0 while they may be worn, otherwise the seconds between checks. Say "turn off look up" or "turn on look up" to compare.
 
 Ten seconds after the glasses come off, or go in the case, the lens goes dark and tilt isn't read. Meeting warnings go out as texts until they're back on.
+
+Off the face but not in the case, the glasses still say they're worn. So after two minutes without any movement, tilt is only checked every 20 seconds, and every minute after ten.

@@ -236,6 +236,7 @@ CLAUDE.md
 
 # Runtime
 daemon/*.log
+daemon/glasses-alerts.json*
 daemon/*.log.old
 daemon/*.pid
 .claude/scheduler-state.json

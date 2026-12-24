@@ -50,7 +50,7 @@ server.tool(
   "Set the main screen on the user's glasses, replacing whatever is there. For things to look at and work with, not for one-sentence answers. You send data and it's drawn for you. To update a screen, call it again with the full new content and the same title and kind.",
   {
     kind: z.enum(["text", "list", "stat", "stats", "chart", "goal", "pair", "agenda", "timer", "steps", "confirm", "html"]).describe(
-      "text: body. list: items. stat: one big value, with unit and detail. stats: two to four values. chart: points, plus an optional headline value. goal: a ring showing percent done. pair: two of stat, chart and goal side by side, when seeing them together matters. steps: instructions, one big step at a time. confirm: something waiting for their yes before you do it. agenda: events, drawn as a timeline with names. timer: counts down minutes. html: anything the others can't do."
+      "text: body. list: items. stat: one big value, with unit and detail. stats: two to four values. chart: points, plus an optional headline value. goal: a ring showing percent done. pair: two of stat, chart and goal side by side, when seeing them together matters. steps: instructions, one big step at a time. confirm: something waiting for their yes before you do it. agenda: events, drawn as a timeline with names. timer: counts down minutes in the corner, without replacing the screen, and lights the lens when done. html: anything the others can't do."
     ),
     title: z.string().describe("Short heading, e.g. 'Today'"),
     body: z.string().optional().describe("text: plain text. confirm: exactly what will happen, or every word of the message"),
@@ -74,7 +74,7 @@ server.tool(
       .array(z.object({ title: z.string(), start: z.string().describe("HH:MM (24-hour) for today; ISO with the date for any other day"), end: z.string().optional() }))
       .optional()
       .describe("agenda: one day's events"),
-    minutes: z.number().optional().describe("timer: how long to count down"),
+    minutes: z.number().optional().describe("timer: how long to count down, named by title. 0 stops it"),
     html: z.string().optional().describe(
       "html: body markup with inline styles for a 576x228 px black canvas. It can't page itself, so if there's more, say so on it and show the next part when they ask. Shown in shades of green, so use white and greys, big type (20px or more) and few elements. No scripts, network or external files; inline SVG works."
     ),
@@ -89,9 +89,31 @@ server.tool("home", "Clear the main screen and go back to the home screen, for w
 
 server.tool(
   "nudge",
-  "Put one line at the bottom of the user's glasses without replacing the screen; it lights the lens. Only for something they'd want to be interrupted for. Texts and Slack messages already reach their glasses, so never repeat those.",
-  { text: z.string().describe("One line, under 60 characters") },
+  "Leave an alert on the user's glasses. Texts and Slack messages already reach their glasses, so never repeat those.",
+  {
+    level: z.enum(["needs", "fyi"]).describe("needs: something is stuck until they act; lights the lens and stays until handled. fyi: nothing to do; waits quietly for their next look up and goes once seen"),
+    title: z.string().describe("Under 45 characters, e.g. 'Rippling needs your approval'"),
+    detail: z.string().optional().describe("One more line, under 50 characters"),
+  },
   (body) => post("nudge", body)
+);
+
+server.tool(
+  "review",
+  "Put a review they'll answer in bulk (email, agenda) on the user's glasses, to go through when they choose. It shows as one quiet line until they ask for it. Send it after texting them the same review.",
+  {
+    title: z.string().describe("'Email review' or 'Agenda review'; the same title replaces the last one"),
+    needs: z.array(z.string()).describe("What needs their answer, most important first, each ideally under 45 characters. Numbered from 1"),
+    rest: z.array(z.string()).optional().describe("Already handled or just to know. Numbered on from needs, shown when they say 'more'"),
+  },
+  (body) => post("review", body)
+);
+
+server.tool(
+  "review_done",
+  "Take a review off the user's glasses once they've answered it, wherever they answered.",
+  { title: z.string() },
+  (body) => post("review-done", body)
 );
 
 await server.connect(new StdioServerTransport());

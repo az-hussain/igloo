@@ -21,13 +21,14 @@ import { tmpdir } from "node:os";
 import crypto from "node:crypto";
 import { normalizeScreen, screenToText, renderHtml } from "./screens.js";
 import { createHome } from "./home.js";
-import { pageCount, homeView } from "../glasses/view.js";
+import { createAlerts } from "./alerts.js";
+import { pageCount, homeView, countdown } from "../glasses/view.js";
 
 const REPLY_DEADLINE_MS = 45_000; // Even waits at least 15s; its real limit is undocumented, hang-ups are logged
 const LONG_POLL_MS = 25_000;
 const APP_ACTIVE_MS = 40_000; // app polled this recently => the lens will show late results
 const MAX_JSON = 64 * 1024;
-const MAX_AUDIO = 2 * 1024 * 1024; // ~65s of 16kHz s16le mono
+const MAX_AUDIO = 4 * 1024 * 1024 + 64 * 1024; // ~2 min of 16kHz s16le mono
 const NOTE_MAX = 110; // two footer lines on the lens
 const GOODBYE = /^(ok(ay)?|alright|no)?\s*(that'?s (all|it)( for now)?|stop( listening)?|never ?mind|(thanks|thank you)( atlas)?|(good)?bye)$/;
 const RECENT_TURN_MS = 2 * 60 * 60 * 1000;
@@ -41,12 +42,24 @@ export function loadGlassesConfig(home) {
   }
 }
 
+const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+
 /** Phrases simple enough to act on without the agent. */
 export function localCommand(text) {
-  const t = text.toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim()
+  const t = text.toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim()
     .replace(/^(hey |ok |okay )?(atlas )?(please |can you )?/, "").replace(/( please| now| atlas| thanks)+$/, "");
   if (/^((go|take me|back|go back|show) )?(to )?(the )?home( screen)?$/.test(t)) return "home";
-  if (/^(hide|close|dismiss|clear)( (this|that|it|the screen))?$|^go (to sleep|dark)$/.test(t)) return "hide";
+  if (/^(show|open|what are|list)( me)?( my| the| all)* alerts$|^(my )?alerts$/.test(t)) return "alerts";
+  if (/^(what did i miss|did i miss anything|what have i missed)$/.test(t)) return "missed";
+  if (/^(clear|dismiss)( (this|that|it|the alert|that alert|this alert))?$/.test(t)) return "clear";
+  if (/^(clear|dismiss)( all| everything)( of them| my| the)?( alerts)?$/.test(t)) return "clear all";
+  const nth = /^(?:clear|dismiss)(?: number| alert)? (\w+)$/.exec(t)?.[1];
+  const n = /^\d+$/.test(nth) ? Number(nth) : NUMBERS.indexOf(nth);
+  if (n > 0) return `clear ${n}`;
+  if (/^(cancel|stop|clear|end|turn off)( my| the| that| all)*( \w+)? timers?$/.test(t)) return "stop timer";
+  const review = /^(?:show|pull up|open|bring up|go through|start|do)(?: me)?(?: the| my)?(?: (email|inbox|agenda))?(?: (?:review|triage|digest))$/.exec(t);
+  if (review) return `review ${(review[1] ?? "").replace("inbox", "email")}`.trim();
+  if (/^(hide|close)( (this|that|it|the screen))?$|^go (to sleep|dark)$/.test(t)) return "hide";
   if (/^(keep|leave) (this|that|it|the screen) (up|on|open)$|^stay (awake|on|up)$/.test(t)) return "keep";
   const tilt = /^(?:turn |switch )?(on |off )?(?:the )?(?:tilt|head tilt|look up)(?: wake| detection)?( on| off)?$/.exec(t);
   if (tilt && Boolean(tilt[1]) !== Boolean(tilt[2])) return `tilt ${(tilt[1] || tilt[2]).trim()}`;
@@ -69,6 +82,8 @@ export function doingLabel(tool) {
   ];
   return rules.find(([re]) => re.test(tool))?.[1] ?? "Working on it";
 }
+
+const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 export function pcmToWav(pcm, rate = 16000) {
   const h = Buffer.alloc(44);
@@ -130,23 +145,25 @@ function readBody(req, limit) {
   });
 }
 
-function bearerMatches(req, expected) {
-  const given = crypto.createHash("sha256").update(req.headers.authorization || "").digest();
-  const want = crypto.createHash("sha256").update(`Bearer ${expected}`).digest();
-  return crypto.timingSafeEqual(given, want);
+function secretMatches(given, expected) {
+  const hash = (v) => crypto.createHash("sha256").update(v).digest();
+  return crypto.timingSafeEqual(hash(given), hash(expected));
 }
 
+const bearerMatches = (req, expected) => secretMatches(req.headers.authorization || "", `Bearer ${expected}`);
+
 /**
- * @param runTurn     (prompt, onTool) => Promise<string>  queue a turn in the glasses session
+ * @param runTurn     (prompt, onTool, side) => Promise<string>  run a turn in the owner's session, or beside it
+ * @param lane        () => { side, busyWith }    side: their session is busy, so answer from the spare one
  * @param textOwner   (text) => void               deliver a late answer by iMessage
  * @param recentTexts () => Promise<string>        recent 1:1 iMessages, for context
  */
-export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, recentTexts, log, events }) {
+export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, recentTexts, log, events, lane = () => ({ side: false }) }) {
   // Time-based start, so an app that outlives a daemon restart never holds a matching stale rev
   const state = {
     rev: Date.now(), done: Date.now(), pending: 0,
     screen: null, screenAt: 0, keep: false, hides: 0,
-    note: "", noteId: Date.now(), heard: "", doing: "", nudge: null, tilt: true,
+    note: "", noteId: Date.now(), heard: "", doing: "", tilt: true, presses: 0, pressedAt: 0,
   };
   const pictures = new Map(); // screen id -> PNG, for HTML screens
   let issued = state.done; // turn ids; time-based for the same reason
@@ -168,9 +185,20 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     onChange: () => bump({}),
   });
 
+  const alerts = createAlerts({
+    file: igloo && resolve(igloo, "daemon/glasses-alerts.json"), log,
+    onChange: () => bump({}),
+    remind: (text) => config.remind !== false && textOwner(text),
+  });
+
   const say = (note) => bump({ note, noteId: state.noteId + 1 });
 
   async function setScreen(raw) {
+    if (raw.kind === "timer") {
+      if (Number(raw.minutes) === 0) alerts.stopTimers((t) => t.title === raw.title);
+      else alerts.startTimer(raw.title, Number(raw.minutes));
+      return;
+    }
     const screen = normalizeScreen(raw, state.screen);
     if (screen.kind === "html") {
       const png = await renderHtml(screen.html, config.chrome);
@@ -183,11 +211,53 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   const clearScreen = () => bump({ screen: null, keep: false });
 
+  const showLocal = (raw) => bump({ screen: normalizeScreen(raw), screenAt: Date.now(), keep: false, note: "" });
+
+  /** The list to number and clear from. @returns what to say if there's nothing to list */
+  function showAlerts(all) {
+    const items = (all ? alerts.recent() : alerts.waiting()).map((a) => ({
+      id: a.id, text: [a.title, a.detail].filter(Boolean).join(": "), ...(all ? { done: Boolean(a.clearedAt) } : {}),
+    }));
+    if (items.length) showLocal({ kind: "list", title: all ? "Last 24 hours" : "Alerts", items });
+    return items.length ? "" : all ? "Nothing in the last day." : "No alerts waiting.";
+  }
+
   /** @returns what to tell them, or null if this one is for the agent */
-  function obey(text) {
-    const command = localCommand(text);
+  function obey(text, showing = "home") {
+    let command = localCommand(text);
+    if (command === "alerts" || command === "missed") {
+      const none = showAlerts(command === "missed");
+      if (none) say(none);
+      return none || screenToText(state.screen);
+    }
+    if (command?.startsWith("clear")) {
+      const listed = ["Alerts", "Last 24 hours"].includes(state.screen?.title) && showing !== "home" && state.screen.title;
+      const open = alerts.waiting();
+      const which = command.slice(6);
+      const hit = which === "all" ? open : which ? open.slice(which - 1, which) : listed || showing === "home" || !state.screen ? open.slice(0, 1) : [];
+      if (hit.length) {
+        alerts.clear((a) => hit.includes(a));
+        if (listed && showAlerts(listed !== "Alerts")) clearScreen();
+        const words = which === "all" ? `Cleared ${plural(hit.length, "alert")}.` : "Cleared.";
+        return say(words), words;
+      }
+      if (which === "all" || (which && listed)) return say("Nothing to clear."), "Nothing to clear.";
+      if (which) return null;
+      command = "hide";
+    }
+    if (command === "stop timer") {
+      const n = alerts.stopTimers();
+      const words = n ? `Stopped ${plural(n, "timer")}.` : "No timer is running.";
+      return say(words), words;
+    }
+    if (command?.startsWith("review")) {
+      const review = alerts.review(command.slice(7));
+      if (!review) return null;
+      showLocal({ kind: "review", stay: 60, ...review });
+      return screenToText(state.screen);
+    }
     if (command === "home") return clearScreen(), say(""), "Home.";
-    if (command === "hide") return bump({ screen: null, keep: false, note: "", nudge: null, hides: state.hides + 1 }), "Hidden.";
+    if (command === "hide") return bump({ screen: null, keep: false, note: "", hides: state.hides + 1 }), "Hidden.";
     if (command === "keep") return bump({ keep: true }), say("Staying up."), "Staying up.";
     if (command?.startsWith("tilt")) {
       const on = command === "tilt on";
@@ -223,20 +293,35 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     ].filter(Boolean).join("\n");
   }
 
-  async function ask(text, { showing = "", source, turn = ++issued }) {
-    bump({ pending: state.pending + 1, note: "", heard: text, doing: "", nudge: null });
+  /** Reviews still open, for any turn that might be the answer to one. */
+  function openReviews() {
+    const open = alerts.reviews();
+    if (!open.length) return "";
+    return `Waiting on their glasses for an answer: ${open.map((r) => r.title).join(", ")}. If they've now answered one, act on it, then call mcp__glasses__review_done with its title.`;
+  }
+
+  async function ask(text, { showing = "", source, turn = ++issued, more = false }) {
+    bump({ pending: state.pending + 1, note: "", heard: text, doing: "" });
     const before = state.screen;
     try {
       const texts = await recentTexts().catch(() => "");
+      const { side, busyWith } = lane();
+      const waiting = alerts.waiting().map((a) => `- ${[a.title, a.detail].filter(Boolean).join(": ")}`).join("\n");
+      const timers = alerts.forLens().timers.filter((t) => t.endsAt > Date.now()).map((t) => `${t.title}, ${countdown(t.endsAt, Date.now())} left`).join("; ");
       const prompt = [
         `Message from your user (${config.owner}) through their smart glasses (${source}):`,
         `"${text}"`,
+        more && "They were still talking when their last message was sent, so this continues it. Treat the two as one request, and fix anything you did on half of it.",
         "",
         onTheLens(showing),
-        texts ? `\nRecent iMessages with them, for context only (already handled):\n${texts}` : "",
+        timers && `Timers running: ${timers}`,
+        waiting && `Alerts waiting on their glasses:\n${waiting}`,
+        openReviews(),
+        side && `Your main session with them is busy${busyWith ? ` (${busyWith})` : ""}, so you're answering here meanwhile. Don't redo that work; if they ask about it, say it's still going.`,
+        side && texts && `Recent iMessages with them, for context only (already handled):\n${texts}`,
         "",
-        "This is NOT an iMessage: do not reply with the imsg tool. The lens has two places, visible together:",
-        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), stats (two to four), chart (line, bar, stacked, donut, ranked; line and bar can compare a few series), goal (progress), pair (two of those side by side), agenda, timer, steps (instructions, one at a time), text. You send the data; it's drawn for you. Use html only when none of them can do it.",
+        "This came from their glasses, NOT iMessage: do not reply with the imsg tool. The lens has two places, visible together:",
+        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), stats (two to four), chart (line, bar, stacked, donut, ranked; line and bar can compare a few series), goal (progress), pair (two of those side by side), agenda, steps (instructions, one at a time), text. timer runs small in the corner and takes over when it's done, so it never replaces the screen. You send the data; it's drawn for you. Use html only when none of them can do it.",
         "- REPLY LINE, your final output: you talking to them, under the main screen. It's for what you did, an answer, or a question back.",
         "They read both at once, so never say the same thing in both. If the answer is just a sentence (\"it's empty\", \"at 3pm\"), don't call show; reply. If you do call show, the reply adds to it (\"Two left.\") and doesn't describe it.",
         "- If you change something the screen shows, make the real change first, then call show again with the full updated screen. Keep the title, kind and item ids the same.",
@@ -246,13 +331,14 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         "- Lists, steps, long text and agendas page by themselves when they say \"more\", \"next\" or \"back\". If \"more\" reaches you, the screen had no more pages: show the next part, or more detail, whichever fits.",
         config.tasksDir && `- Their tasks are lines under a "### YYYY-MM-DD" heading in ${config.tasksDir}/YYYY-MM.md, top first. Home shows only today's heading. Today's tasks go there as "- [ ] Task"; finished ones become "- [x]"; ones for a later day become an all-day event on their personal calendar.`,
         "- Before you buy anything, message anyone else or delete something, call show with kind confirm and the exact details: for a message, who it's to in the title and every word of it in the body. Then stop and wait for a clear yes in their next message. Do exactly what was shown; if anything changes, show it again and ask again. No answer means no. Once it's done or dropped, call mcp__glasses__home.",
+        "- For anything about their meetings, check the calendar of every account list_accounts returns, not just one or two.",
         "- Reply line: plain text, no markdown. Aim for under 100 characters; longer replies take over the main screen.",
         "- Speech is transcribed, so allow for misheard words. \"The second one\" refers to the numbering above.",
         "- Be quick: only read the files you need.",
-      ].filter((l) => l !== undefined).join("\n");
-      const reply = (await runTurn(prompt, (tool) => bump({ doing: doingLabel(tool) }))).trim();
+      ].filter((l) => typeof l === "string").join("\n");
+      const reply = (await runTurn(prompt, (tool) => bump({ doing: doingLabel(tool) }), side)).trim();
       const changed = state.screen !== before && state.screen;
-      turns.push({ at: Date.now(), text, reply });
+      if (side) turns.push({ at: Date.now(), text, reply }); // their own session already has the rest
       if (turns.length > 5) turns.shift();
       if (changed || reply.length <= NOTE_MAX) say(reply.slice(0, NOTE_MAX) || (changed ? "" : "Done."));
       else await setScreen({ title: "", body: reply, stay: Math.min(90, 10 + reply.length / 15) });
@@ -324,8 +410,8 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     if (localCommand(text) === "hide") return obey(text), json(res, 200, { text, end: true });
     const turn = ++issued;
     json(res, 202, { text, turn });
-    if (obey(text)) return bump({ done: Math.max(state.done, turn) });
-    askInBackground(text, { turn, showing: req.headers["x-showing"], source: "voice" });
+    if (obey(text, req.headers["x-showing"]) !== null) return bump({ done: Math.max(state.done, turn) });
+    askInBackground(text, { turn, showing: req.headers["x-showing"], source: "voice", more: req.headers["x-more"] === "1" });
   }
 
   function poll(url, res) {
@@ -335,9 +421,10 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       clearTimeout(timer);
       waiters.delete(send);
       lastPollAt = Date.now();
-      const { rev, done, screen, keep, hides, note, noteId, heard, doing, nudge, tilt } = state;
+      const { rev, done, screen, keep, hides, note, noteId, heard, doing, tilt, presses, pressedAt } = state;
       json(res, 200, {
-        rev, done, keep, hides, note, noteId, heard, doing, nudge, tilt, screen,
+        rev, done, keep, hides, note, noteId, heard, doing, tilt, screen, presses, alerts: alerts.forLens(),
+        pressAge: Date.now() - pressedAt,
         screenAge: Date.now() - state.screenAt, home: home.get(), thinking: state.pending > 0,
       });
     };
@@ -352,7 +439,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   const APP_FILES = {
     "/app/": ["glasses/index.html", "text/html; charset=utf-8"],
-    ...Object.fromEntries(["app", "view", "draw", "ink", "charts", "ears", "look", "wear"].map(
+    ...Object.fromEntries(["app", "view", "draw", "ink", "charts", "ears", "look", "still", "wear"].map(
       (f) => [`/app/${f}.js`, [`glasses/${f}.js`, "text/javascript; charset=utf-8"]]
     )),
     "/app/sdk.js": [
@@ -377,17 +464,38 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       res.writeHead(200, { "content-type": type, "cache-control": "no-store", "referrer-policy": "no-referrer" });
       return res.end(content);
     }
-    if (["POST /glasses/screen", "POST /glasses/home", "POST /glasses/nudge"].includes(key)) {
+    // An iPhone Shortcut calls this. Its secret can only turn the glasses' mic on or send what they said.
+    if (config.pressToken && url.pathname.startsWith("/glasses/press/")) {
+      if (!secretMatches(url.pathname.slice(15), config.pressToken)) return json(res, 401, { error: "unauthorized" });
+      bump({ presses: state.presses + 1, pressedAt: Date.now() });
+      return json(res, 200, { ok: true });
+    }
+    // Coding agents on this Mac. Their token can only raise and clear alerts.
+    if (key === "POST /glasses/alert") {
+      if (!config.alertToken || !bearerMatches(req, config.alertToken)) return json(res, 401, { error: "unauthorized" });
+      const body = JSON.parse(await readBody(req, MAX_JSON));
+      if (!body.key) return json(res, 400, { error: "key is required" });
+      try {
+        body.clear ? alerts.clear((a) => a.key === body.key) : alerts.add(body);
+        return json(res, 200, { ok: true });
+      } catch (e) {
+        return json(res, 400, { error: e.message });
+      }
+    }
+    if (["screen", "home", "nudge", "review", "review-done"].some((p) => key === `POST /glasses/${p}`)) {
       if (!bearerMatches(req, config.agentToken)) return json(res, 401, { error: "unauthorized" });
       try {
         const body = JSON.parse((await readBody(req, MAX_JSON)).toString() || "{}");
         if (key.endsWith("home")) clearScreen();
         else if (key.endsWith("screen")) await setScreen(body);
-        else {
-          const text = String(body.text ?? "").replace(/\s+/g, " ").trim().slice(0, NOTE_MAX);
-          if (!text) return json(res, 400, { error: "text is required" });
-          bump({ nudge: { id: crypto.randomUUID(), text } });
-        }
+        else if (key.endsWith("review")) {
+          const { title, needs, rest } = normalizeScreen({ ...body, kind: "review" });
+          if (!title) throw new Error("title is required");
+          alerts.addReview({ title, needs, rest });
+        } else if (key.endsWith("review-done")) {
+          if (!alerts.endReview(body.title)) throw new Error(`no open review called "${body.title}"`);
+          if (state.screen?.kind === "review") clearScreen();
+        } else alerts.add({ level: body.level, title: body.title, detail: body.detail });
         return json(res, 200, { ok: true, open: waiters.size > 0 || Date.now() - lastPollAt < APP_ACTIVE_MS });
       } catch (e) {
         return json(res, 400, { error: e.message });
@@ -406,7 +514,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         const text = String(JSON.parse(await readBody(req, MAX_JSON)).text || "").trim();
         if (!text) return json(res, 400, { error: "no text" });
         json(res, 202, { ok: true });
-        return obey(text) ?? askInBackground(text, { showing: req.headers["x-showing"], source: "typed" });
+        return obey(text, req.headers["x-showing"]) ?? askInBackground(text, { showing: req.headers["x-showing"], source: "typed" });
       }
       case "POST /glasses/audio":
         return audio(req, res);
@@ -417,12 +525,27 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         return res.end(png);
       }
       case "POST /glasses/warned":
-        home.warned(String(JSON.parse(await readBody(req, 4096)).key));
+      case "POST /glasses/dismissed": {
+        const about = String(JSON.parse(await readBody(req, 4096)).key);
+        if (key.endsWith("dismissed")) alerts.dismiss(about);
+        else if (about.startsWith("timer:")) alerts.confirm(about);
+        else home.warned(about);
         return json(res, 200, { ok: true });
+      }
+      case "POST /glasses/seen":
+        alerts.seen([].concat(JSON.parse(await readBody(req, 4096)).ids ?? []));
+        return json(res, 200, { ok: true });
+      case "POST /glasses/page": {
+        const { to } = JSON.parse(await readBody(req, 1024));
+        if (["next", "back"].includes(to) && pageCount(state.screen) > 1) obey(to);
+        return json(res, 200, { ok: true });
+      }
       case "POST /glasses/battery": {
         const b = JSON.parse(await readBody(req, 1024));
         const entry = { at: new Date().toISOString() };
         for (const k of ["level", "worn", "inCase", "charging", "off", "tilt"]) if (["number", "boolean"].includes(typeof b[k])) entry[k] = b[k];
+        if (typeof b.still === "number") entry.still = b.still;
+        entry.reads = Math.round(Number(b.used?.reads) || 0);
         for (const k of ["all", "lit", "mic", "tilt"]) entry[`${k}S`] = Math.round(Number(b.used?.[k]) || 0);
         if (igloo) appendFileSync(resolve(igloo, "daemon/battery.log"), JSON.stringify(entry) + "\n");
         return json(res, 200, { ok: true });
@@ -448,7 +571,8 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
   return {
     listen: () => server.listen(config.port, "127.0.0.1", () => log(`GLASSES: listening on 127.0.0.1:${config.port}`)),
     server,
-    /** Recent glasses exchanges, so "that thing I just said" works over iMessage too. */
+    openReviews,
+    /** Recent glasses exchanges from the spare session, so "that thing I just said" works over iMessage too. */
     recentTurns: () =>
       turns
         .filter((t) => Date.now() - t.at < RECENT_TURN_MS)

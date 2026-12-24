@@ -12,16 +12,14 @@ export const clip = (s, n) => (s.length > n ? s.slice(0, n - 3).trimEnd() + "...
 
 // ── Which screen ────────────────────────────────────────────────────────────
 
-const inProgress = (s, now) =>
-  s.kind === "timer" ? now < s.endsAt : Boolean(s.ongoing) && !(s.items?.length && s.items.every((i) => i.done));
+const inProgress = (s) => Boolean(s.ongoing) && !(s.items?.length && s.items.every((i) => i.done));
 
 /** What a look-up should bring back: the agent's screen, or home. */
 export function recall({ screen, keep, usedAt, sleptAt, now }) {
   if (!screen) return "home";
   if (keep) return "screen";
-  if (screen.kind === "timer" && now < screen.endsAt) return "screen";
-  if (inProgress(screen, now)) return now - usedAt < IN_USE_MS ? "screen" : "home";
-  return now - Math.max(sleptAt, screen.endsAt ?? 0) < RECALL_MS ? "screen" : "home";
+  if (inProgress(screen)) return now - usedAt < IN_USE_MS ? "screen" : "home";
+  return now - sleptAt < RECALL_MS ? "screen" : "home";
 }
 
 // ── Text and lists ──────────────────────────────────────────────────────────
@@ -105,7 +103,24 @@ export function shares(points, max) {
   return { total, parts: all.map((p) => ({ ...p, share: p.value / total })) };
 }
 
+const REVIEW_ROWS = 6;
+
+/** A review as pages of lines: what needs them first, everything numbered, items never split or cut. */
+export function reviewPages({ needs, rest }) {
+  const pages = (items, from) => {
+    const out = [];
+    items.forEach((text, i) => {
+      const lines = hardWrap(text, LINE - 4).map((l, k) => (k ? `     ${l}` : `${from + i}.  ${l}`));
+      if (!out.length || out.at(-1).length + lines.length > REVIEW_ROWS) out.push([]);
+      out.at(-1).push(...lines);
+    });
+    return out;
+  };
+  return [...pages(needs, 1).map((lines) => ({ lines })), ...pages(rest, needs.length + 1).map((lines) => ({ lines, rest: true }))];
+}
+
 export function pageCount(screen, now = Date.now()) {
+  if (screen?.kind === "review") return reviewPages(screen).length;
   if (screen?.kind === "steps") return screen.steps.length;
   if (screen?.kind === "confirm") return confirmPage(screen).pages;
   if (screen?.kind === "agenda") return agendaPage(screen, now).pages;
@@ -116,6 +131,11 @@ export function pageCount(screen, now = Date.now()) {
 export function textPage(screen) {
   const pages = pageCount(screen);
   const page = Math.min(screen.page || 0, pages - 1);
+  if (screen.kind === "review") {
+    const { lines, rest } = reviewPages(screen)[page];
+    const about = rest ? "just to know" : `${screen.needs.length} need${screen.needs.length === 1 ? "s" : ""} you`;
+    return { title: [clip(screen.title, 30), about, pages > 1 && `${page + 1}/${pages}`].filter(Boolean).join("   "), body: lines.join("\n") };
+  }
   const start = page * PAGE_ITEMS;
   const body =
     screen.kind === "list"
@@ -133,16 +153,66 @@ export function textPage(screen) {
 
 // ── The conversation strip ──────────────────────────────────────────────────
 
-const SPIN = ["◐", "●", "◑", "○"]; // the lens font has no ✓, ◓ or ◒, and drops missing symbols silently
+const DOTS = [".", "..", "..."];
 
-/** Bottom line: a mark, present only when there's something to say, and up to two lines of words. */
-export function strip({ note, heard, doing, nudge, thinking, listening, offline }, frame = 0) {
-  if (listening) return { mark: "●", words: note ? clip(note, STRIP) : "Listening" };
-  if (thinking) return { mark: SPIN[frame % 4], words: [heard && clip(`"${heard}"`, 50), doing].filter(Boolean).join("\n") || "Working on it" };
-  if (offline) return { mark: "○", words: "Reconnecting" };
-  const words = note || nudge?.text;
-  return words ? { mark: "◎", words: clip(words, STRIP) } : { mark: " ", words: " " };
+const line = (s) => clip(s.replace(/\s+/g, " "), 52);
+const both = (a, b) => [a, b].filter(Boolean).join(": ");
+
+/** What alerts and reviews say on the strip, and which quiet ones that shows. */
+export function alertLines({ waiting = [], reviews = [] } = {}) {
+  const needs = waiting.filter((a) => a.level === "needs");
+  const fyi = waiting.filter((a) => a.level === "fyi");
+  const quiet = [
+    ...reviews.map((r) => ({ text: `${r.title} ready${r.needs ? `, ${r.needs} need${r.needs === 1 ? "s" : ""} you` : ""}` })),
+    ...fyi.map((a) => ({ text: both(a.title, a.detail), id: a.id })),
+  ];
+  const more = (n) => (n > 0 ? `   +${n}` : "");
+  const show = ({ text }, left) => clip(text, 50 - more(left).length) + more(left);
+  if (!needs.length) {
+    const shown = quiet.slice(0, 2);
+    return { needs: false, seen: shown.map((q) => q.id).filter(Boolean), words: shown.map((q, i) => show(q, i === 1 ? quiet.length - 2 : 0)).join("\n") };
+  }
+  const [first] = needs;
+  const lines = quiet.length
+    ? [show({ text: both(first.title, first.detail) }, needs.length - 1), show(quiet[0], quiet.length - 1)]
+    : [show({ text: first.title }, needs.length - 1), first.detail && line(first.detail)];
+  return { needs: true, seen: quiet[0]?.id ? [quiet[0].id] : [], words: lines.filter(Boolean).join("\n") };
 }
+
+/**
+ * Bottom lines. A circle only ever means the mic is on.
+ * @param alerts from alertLines, or null to leave them out
+ */
+export function strip({ note, heard, doing, thinking, listening, held, offline, alerts, timer }, frame = 0) {
+  if (listening) return { mark: "●", words: [held ? "Listening until you let go" : "Listening", heard ? `"${line(heard)}"` : note && line(note)].filter(Boolean).join("\n") };
+  if (thinking) return { mark: DOTS[frame % 3], words: [heard && clip(`"${heard}"`, 50), doing].filter(Boolean).join("\n") || "Working on it" };
+  if (offline) return { mark: " ", words: "Reconnecting" };
+  if (note) return { mark: " ", words: clip(note, STRIP) };
+  if (alerts?.words) return { mark: alerts.needs ? "!" : " ", words: alerts.words };
+  return { mark: " ", words: timer || " " };
+}
+
+// ── Timers and takeovers ────────────────────────────────────────────────────
+
+const DONE_TIMER_MS = 2 * 60_000;
+
+/** The next timer to finish, for the corner. Seconds only in the last minute, so the lens isn't redrawn all day. */
+export function timerLabel(timers, now) {
+  const next = (timers ?? []).filter((t) => t.endsAt > now).sort((a, b) => a.endsAt - b.endsAt)[0];
+  if (!next) return "";
+  const left = next.endsAt - now;
+  return `${clip(next.title, 14)} ${left <= 60_000 ? countdown(next.endsAt, now) : span(left)}`;
+}
+
+/** What should cover the lens now: a meeting about to start, then a timer that's done. */
+export function takeovers(home, timers, now) {
+  const meeting = headsUp(home, now);
+  const done = (timers ?? []).filter((t) => t.endsAt <= now && now - t.endsAt < DONE_TIMER_MS);
+  return [...(meeting ? [{ ...meeting, kind: "meeting" }] : []), ...done.map((t) => ({ kind: "timer", key: `timer:${t.id}`, title: t.title }))];
+}
+
+/** In a meeting, only takeovers light the lens. All-afternoon blocks don't count. */
+export const inMeeting = (home, now) => (home?.events ?? []).some((e) => e.start <= now && e.end > now && e.end - e.start < LONG_MS);
 
 // ── Home ────────────────────────────────────────────────────────────────────
 

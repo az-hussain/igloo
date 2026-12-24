@@ -7,7 +7,7 @@ const BYTES_PER_MS = 32;
 const MIN_LEVEL = 250; // RMS below this is never speech
 const OVER_NOISE = 3; // speech must be this much louder than the background
 const MIN_SPEECH_MS = 250; // ignores clicks and bumps
-const END_SILENCE_MS = 1000;
+const END_SILENCE_MS = 1500;
 const PRE_ROLL_MS = 500; // kept from before speech starts, so the first word isn't cut
 
 function level(pcm) {
@@ -25,11 +25,19 @@ export function createEars({ quietMs = 10_000 } = {}) {
   let silenceMs = 0;
   let waitedMs = 0;
 
+  let held = false;
+
   const heardSpeech = () => speechMs >= MIN_SPEECH_MS;
 
   return {
     heardSpeech,
     audio: () => chunks,
+    /** While held, no pause ends it. */
+    hold: (on) => {
+      held = on;
+      silenceMs = waitedMs = 0;
+    },
+    held: () => held,
     /** @returns "done" after an utterance, "quiet" if nobody spoke, otherwise null */
     hear(pcm) {
       const ms = pcm.byteLength / BYTES_PER_MS;
@@ -44,6 +52,7 @@ export function createEars({ quietMs = 10_000 } = {}) {
         silenceMs = 0;
         return null;
       }
+      if (held) return null;
       silenceMs += ms;
       if (heardSpeech()) return silenceMs >= END_SILENCE_MS ? "done" : null;
 

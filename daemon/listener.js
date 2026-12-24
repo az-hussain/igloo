@@ -268,9 +268,26 @@ function enqueueSchedule(schedule) {
   pump();
 }
 
-function enqueueGlasses(prompt, onTool) {
+const FOLLOW_UP_MS = 20_000;
+
+/**
+ * The glasses share the owner's session. When that's busy with something long,
+ * a spare session answers instead; a follow-up to what they just said waits.
+ */
+function glassesLane() {
+  const { running, queue, current, startedAt } = laneFor(GLASSES.owner);
+  if (!running && !queue.length) return { side: false };
+  if (current?.kind === "glasses" && Date.now() - startedAt < FOLLOW_UP_MS && !queue.some((q) => q.kind !== "glasses")) return { side: false };
+  const busyWith =
+    current?.kind === "schedule" ? current.schedule.name
+    : current?.kind === "message" ? `their text: "${current.messages.map((m) => m.text).join(" ").slice(0, 120)}"`
+    : "something they asked for on their glasses";
+  return { side: true, busyWith };
+}
+
+function enqueueGlasses(prompt, onTool, side) {
   return new Promise((ok, fail) => {
-    laneFor(`${GLASSES.owner}-glasses`).queue.push({ kind: "glasses", prompt, onTool, ok, fail });
+    laneFor(side ? `${GLASSES.owner}-glasses` : GLASSES.owner).queue.push({ kind: "glasses", prompt, onTool, ok, fail });
     pump();
   });
 }
@@ -283,6 +300,8 @@ function pump() {
     if (capped && activeCount >= MAX_CONCURRENT) continue;
     const item = ln.queue.shift();
     ln.running = true;
+    ln.current = item;
+    ln.startedAt = Date.now();
     if (capped) activeCount++;
     saveDispatchState();
     (async () => {
@@ -298,6 +317,7 @@ function pump() {
         log(`ERROR [lane=${laneKey}]: ${e.message}`);
       }
       ln.running = false;
+      ln.current = null;
       if (capped) activeCount--;
       pump();
     })();
@@ -319,13 +339,17 @@ function glassesArgs() {
     },
   };
   // `=` form: both flags are variadic and would otherwise swallow the prompt
-  return [`--mcp-config=${JSON.stringify(mcp)}`, "--allowedTools=mcp__glasses__show,mcp__glasses__home,mcp__glasses__nudge"];
+  return [`--mcp-config=${JSON.stringify(mcp)}`, "--allowedTools=mcp__glasses__show,mcp__glasses__home,mcp__glasses__nudge,mcp__glasses__review,mcp__glasses__review_done"];
 }
 
 function dispatchGlasses(sessionKey, prompt, onTool = () => {}) {
   return new Promise((ok, fail) => {
     const { id: sid, isNew } = getOrCreateSession(sessionKey);
-    const args = ["--print", "--output-format", "stream-json", "--verbose", "--model", GLASSES.model || MODEL, ...glassesArgs()];
+    const args = ["--print", "--output-format", "stream-json", "--verbose"];
+    // In their own session, match what their texts run with
+    if (sessionKey === GLASSES.owner) args.push("--chrome", "--model", MODEL);
+    else args.push("--model", GLASSES.model || MODEL);
+    args.push(...glassesArgs());
     args.push(isNew ? "--session-id" : "--resume", sid);
     args.push(isNew ? buildContext() + prompt : prompt);
     log(`GLASSES SPAWN: ${sid} [session=${sessionKey}]`);
@@ -378,7 +402,7 @@ async function recentTexts() {
     .map((line) => {
       const [mine, text, hex] = line.split("\x1f");
       const body = text.trim() || decodeAttributedHex(hex) || "";
-      return body && `${mine === "1" ? "You" : "Them"}: ${body.replace(/\s+/g, " ").slice(0, 300)}`;
+      return body && `${mine === "1" ? "You" : "Them"}: ${body.replace(/\s+/g, " ").slice(0, 1800)}`;
     })
     .filter(Boolean)
     .join("\n");
@@ -393,7 +417,7 @@ function textOwner(text) {
 
 const glasses =
   GLASSES &&
-  createGlasses({ config: GLASSES, igloo: IGLOO_HOME, codeDir: CODE_DIR, runTurn: enqueueGlasses, textOwner, recentTexts, log });
+  createGlasses({ config: GLASSES, igloo: IGLOO_HOME, codeDir: CODE_DIR, runTurn: enqueueGlasses, textOwner, recentTexts, log, lane: glassesLane });
 
 // ── Dispatch to Claude ──────────────────────────────────────────────────────
 
@@ -408,6 +432,7 @@ function dispatch(meta, messages) {
 
     const sessionKey = sessionKeyFor({ sender, isGroup, chatId });
     const fromGlasses = GLASSES && sessionKey === GLASSES.owner ? glasses.recentTurns() : "";
+    const reviews = GLASSES && sessionKey === GLASSES.owner ? glasses.openReviews() : "";
 
     const prompt = [
       isGroup
@@ -420,6 +445,7 @@ function dispatch(meta, messages) {
         ? `This is a GROUP chat — do NOT use the imsg MCP send_message tool (it only supports 1:1 numbers/emails). Reply with: imsg send --chat-id ${chatId} --text "..." via Bash. Use the imsg MCP get_history tool with chat_id=${chatId} to pull recent context before replying if useful. This was queued because the text contains "atlas" — that only means the WORD appeared, not that the message is necessarily directed at you (people talk about you in the third person, or the word could appear incidentally). Check the actual content and conversational context before replying; if it's not really addressed to you, it's fine to stay silent.`
         : "",
       fromGlasses && `Recent exchanges through their glasses, for context only (already handled):\n${fromGlasses}`,
+      reviews,
       "Read your memory files for context. Send your reply via the imsg MCP tool.",
     ].filter(Boolean).join("\n");
 
@@ -488,6 +514,9 @@ function dispatchSchedule(schedule) {
       "",
       schedule.prompt,
       "",
+      (schedule.owner || "azhar") === GLASSES?.owner
+        ? "If you text them a review with several things to answer (email, agenda), also call mcp__glasses__review with the same items, shortened, so they can go through it on their glasses. Same title every time, e.g. \"Email review\". Skip it if nothing needs an answer.\n"
+        : "",
       "Follow the behavioral guidelines in core/HEARTBEAT.md.",
       "Your final output line MUST be: HEARTBEAT_OK: <summary> or HEARTBEAT_ERR: <error>",
       "Read memory/MEMORY.md for context.",

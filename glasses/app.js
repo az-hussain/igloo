@@ -1,20 +1,27 @@
 import { waitForEvenAppBridge, OsEventTypeList as Ev } from "@evenrealities/even_hub_sdk";
-import { recall, textPage, strip, headsUp, DEFAULT_STAY_S } from "./view.js";
-import { tiles, mirror, TILES, W, H } from "./draw.js";
+import { recall, textPage, strip, alertLines, takeovers, timerLabel, inMeeting, DEFAULT_STAY_S } from "./view.js";
+import { tiles, hasCorner, mirror, TILES, W, H } from "./draw.js";
 import { createEars } from "./ears.js";
 import { createLook } from "./look.js";
+import { createStill } from "./still.js";
 import { createWear } from "./wear.js";
 
 const token = new URLSearchParams(location.search).get("t") || "";
-const MAX_TALK_MS = 30_000;
+const MAX_TALK_MS = 120_000;
+const DEAD_MIC_MS = 10_000;
 const FORGET_NOTE_MS = 5 * 60_000;
 const NOTE_MS = 30_000; // on a screen that stays lit
+const NOTE_OVER_ALERT_MS = 10_000; // a reply gives way to something that needs them
+const ALERT_MS = 10_000; // how long that shows over a screen that isn't home
+const WORK_LIT_MS = 15_000; // work longer than this goes on in the dark
+const DONE_TIMER_LIT_MS = 60_000;
+const SEEN_S = 3;
 const BATTERY_MS = 5 * 60_000;
 const $ = (id) => document.getElementById(id);
 
 // What the Mac last told us, plus what only this app knows
-const hub = { screen: null, keep: false, note: "", noteId: 0, heard: "", doing: "", nudge: null, home: null, thinking: false, done: 0, hides: 0, tilt: true };
-const local = { listening: false, offline: false, problem: "", hiddenNote: 0, seenNudge: null, picture: null };
+const hub = { screen: null, keep: false, note: "", noteId: 0, heard: "", doing: "", alerts: {}, home: null, thinking: false, done: 0, hides: 0, tilt: true, presses: 0 };
+const local = { listening: false, offline: false, problem: "", hiddenNote: 0, picture: null };
 let bridge = null;
 
 // ── Hub ─────────────────────────────────────────────────────────────────────
@@ -66,12 +73,17 @@ function take(s, first) {
     local.hiddenNote = s.noteId;
     return wake();
   }
+  if (s.presses !== old.presses && s.pressAge < 10_000) press();
   if (s.hides !== old.hides) {
-    alert = null;
+    clearCover();
     showing = "home";
     local.hiddenNote = s.noteId;
     return sleep();
   }
+  if (s.thinking && !old.thinking) workSince ||= now;
+  if (!s.thinking) workSince = 0;
+  const known = new Set((old.alerts?.waiting ?? []).map((a) => a.id));
+  if (needsThem().some((a) => !known.has(a.id))) needsDue = true;
   if (s.thinking || s.noteId !== old.noteId) usedAt = now;
   if (s.noteId !== old.noteId) {
     local.problem = "";
@@ -82,9 +94,7 @@ function take(s, first) {
     usedAt = now;
     return wake();
   }
-  const news =
-    s.noteId !== old.noteId || (s.nudge && s.nudge.id !== old.nudge?.id) || s.keep !== old.keep ||
-    s.screen?.page !== old.screen?.page || (s.thinking && !old.thinking);
+  const news = s.noteId !== old.noteId || s.keep !== old.keep || s.screen?.page !== old.screen?.page;
   news ? wake() : draw();
 }
 
@@ -110,24 +120,36 @@ let asleep = false;
 let awakeUntil = 0;
 let sleptAt = 0;
 let usedAt = 0; // last time they talked or the screen changed
-let glanced = false; // woken by a look, so what's up has been seen
+let litAt = 0; // when the lens last came on
+let glanced = false; // they looked or tapped, so what's up has been seen
+let workSince = 0;
 
-// Two minutes before a meeting this covers whatever is up, dark or not, until
-// the meeting starts or they touch or talk
-let alert = null;
-const alerted = new Set();
+// A meeting two minutes out, or a finished timer, covers whatever is up, dark or
+// not, until they touch or talk or it runs out
+let cover = null;
+const covered = new Set(); // keys already dealt with
+
+// Something new that needs them lights the lens, once they're done talking
+let needsDue = false;
+let needsUntil = 0;
+const needsThem = () => (hub.alerts?.waiting ?? []).filter((a) => a.level === "needs");
+const onStrip = new Map(); // quiet alerts on the lens now, and for how many seconds
 
 const stayMs = (screen) => (screen?.stay ?? DEFAULT_STAY_S) * 1000;
 const busy = () => talking || local.listening || hub.thinking;
+const noteUp = () => Boolean(hub.note) && hub.noteId !== local.hiddenNote;
 
 function wake(looked = false) {
   const now = Date.now();
   if (wear.off(now)) return asleep ? undefined : sleep(); // nobody to see it
   if (asleep) {
+    litAt = now;
+    glanced = false;
+    onStrip.clear();
     showing = recall({ ...hub, usedAt, sleptAt, now });
     if (now - sleptAt > FORGET_NOTE_MS && hub.noteId === noteAtSleep) local.hiddenNote = hub.noteId;
   }
-  glanced = looked;
+  if (looked) glanced = true;
   asleep = false;
   awakeUntil = now + (showing === "screen" ? stayMs(hub.screen) : DEFAULT_STAY_S * 1000);
   draw();
@@ -135,66 +157,109 @@ function wake(looked = false) {
 
 let noteAtSleep = 0;
 let noteAt = 0;
+/** Also ends the conversation. If he's still working, the answer lights the lens, with the mic off until they tap. */
 function sleep() {
-  if (glanced && hub.nudge) local.seenNudge = hub.nudge.id;
+  if (ears) micOff();
+  talking = false;
+  waitingFor = 0;
+  const now = Date.now();
+  const seen = glanced ? [...onStrip].filter(([, s]) => s >= SEEN_S).map(([id]) => id) : [];
+  if (seen.length) call("/glasses/seen", { body: JSON.stringify({ ids: seen }) }).catch(() => {});
+  onStrip.clear();
+  if (!asleep && noteUp() && needsThem().length && now - litAt > SEEN_S * 1000) local.hiddenNote = hub.noteId;
   noteAtSleep = hub.noteId;
   local.problem = "";
   asleep = true;
-  awakeUntil = 0;
-  sleptAt = Date.now();
+  awakeUntil = needsUntil = 0;
+  sleptAt = now;
   draw();
 }
 
+/** @returns whether there was something covering the lens */
+function clearCover() {
+  if (!cover) return false;
+  covered.add(cover.key);
+  if (cover.kind === "timer") call("/glasses/dismissed", { body: JSON.stringify({ key: cover.key }) }).catch(() => {});
+  cover = null;
+  return true;
+}
+
+function updateCover(now, off) {
+  if (cover && now > cover.until) {
+    covered.add(cover.key);
+    cover = null;
+    draw();
+  }
+  // Off their face, leave it unconfirmed so the Mac sends a text instead
+  if (off) return;
+  const due = takeovers(hub.home, hub.alerts?.timers, now).find((t) => !covered.has(t.key));
+  if (!due || due.key === cover?.key || (cover && cover.kind === "meeting")) return;
+  cover = { ...due, since: now, until: due.kind === "meeting" ? due.start + 5000 : now + DONE_TIMER_LIT_MS };
+  asleep ? wake() : draw();
+}
+
+function updateNeeds(now) {
+  if (needsUntil && now > needsUntil) {
+    needsUntil = 0;
+    draw();
+  }
+  if (!needsDue || busy() || cover || (!asleep && noteUp())) return;
+  needsDue = false;
+  if (!needsThem().length || inMeeting(hub.home, now) || still.checkEvery()) return;
+  if (asleep) local.hiddenNote = hub.noteId;
+  needsUntil = now + ALERT_MS;
+  wake();
+}
+
 let lastTick = Date.now();
+let lastLabel = "";
 function tick() {
   const now = Date.now();
   const off = wear.off(now);
   power(now, off);
-  const timer = hub.screen?.kind === "timer" && hub.screen;
-  if (timer && lastTick < timer.endsAt && now >= timer.endsAt) {
-    showing = "screen";
-    asleep = false;
-    wake();
-  }
-  const soon = headsUp(hub.home, now);
-  // Off their face, leave it unconfirmed so the Mac sends a text instead
-  if (soon && !off && !alerted.has(soon.key)) {
-    alerted.add(soon.key);
-    alert = { ...soon, since: now };
-    if (asleep) wake();
-  }
-  if (alert && now > alert.start + 5000) {
-    alert = null;
-    wake();
-  }
-  if (busy()) noteAt = Math.max(noteAt, now - 10_000); // don't pull a reply away mid-conversation
-  if (!asleep && hub.note && local.hiddenNote !== hub.noteId && now - noteAt > NOTE_MS) {
+  updateCover(now, off);
+  updateNeeds(now);
+  if (ears && now - heardAt > DEAD_MIC_MS) sendUtterance(); // the mic went silent on us
+  if (busy()) noteAt = Math.max(noteAt, now - 5000); // don't pull a reply away mid-conversation
+  const noteFor = needsThem().length ? NOTE_OVER_ALERT_MS : NOTE_MS;
+  if (!asleep && noteUp() && now - Math.max(noteAt, litAt) > noteFor) {
     local.hiddenNote = hub.noteId;
     draw();
   }
   const newMinute = Math.floor(now / 60_000) !== Math.floor(lastTick / 60_000);
   lastTick = now;
   if (asleep) return;
-  if (alert) {
+  for (const [id, s] of onStrip) onStrip.set(id, s + 1);
+  if (cover) {
     awakeUntil = Math.max(awakeUntil, now + 2000);
-    if (now - alert.since < 9000 || Math.floor(now / 10_000) !== Math.floor((now - 1000) / 10_000)) draw();
+    if (now - cover.since < 9000 || Math.floor(now / 10_000) !== Math.floor((now - 1000) / 10_000)) draw();
   }
-  if (busy()) awakeUntil = Math.max(awakeUntil, now + 10_000);
+  if (local.listening) awakeUntil = Math.max(awakeUntil, now + 10_000);
+  if (workSince) awakeUntil = Math.max(awakeUntil, workSince + WORK_LIT_MS);
   if (now > awakeUntil && !hub.keep) return sleep();
-  if (newMinute || hub.thinking || (timer && showing === "screen" && now < timer.endsAt + 1000)) draw();
+  const label = timerLabel(hub.alerts?.timers, now);
+  if (newMinute || working() || label !== lastLabel) draw();
+  lastLabel = label;
 }
 
 // ── Power ───────────────────────────────────────────────────────────────────
 //
-// Off their face the lens stays dark and tilt isn't read. The battery level goes
-// to the Mac with what was running since the last report, so drain can be compared.
+// Off their face the lens stays dark and tilt isn't read. Worn, it's read about
+// once a second, faster for a moment to confirm a lift. Put down somewhere, it's
+// only checked now and then. The battery level goes to the Mac with what was running since the last report, so drain can be compared.
 
 const wear = createWear();
 let look = createLook();
-let tiltOn = null; // null: not known, ask again
+let still = createStill();
+const SLOW = 1000;
+const QUICK = 200;
+const CHECK_MS = 2500;
+let tilt = null; // how often it's read, 0 when off; null: not known, ask again
+let quickUntil = 0;
+let checkedAt = 0;
 let settingTilt = false;
 let wasOff = false;
-let used = { lit: 0, mic: 0, tilt: 0, all: 0 }; // seconds
+let used = { lit: 0, mic: 0, tilt: 0, all: 0, reads: 0 }; // seconds, and tilt readings
 let reported = "";
 let reportedAt = 0;
 let reporting = false;
@@ -206,34 +271,37 @@ function power(now, off) {
   used.all += s;
   if (!asleep) used.lit += s;
   if (ears) used.mic += s;
-  if (tiltOn) used.tilt += s;
+  if (tilt) used.tilt += s;
   if (off && !wasOff) {
-    alert = null;
-    endConversation();
+    cover = null;
     sleep();
   }
   wasOff = off;
-  setTilt(!off && hub.tilt !== false);
+  const allowed = !off && hub.tilt !== false;
+  if (!allowed) still = createStill(); // not watching, so nothing to go on
+  const gap = still.checkEvery();
+  if (gap && now - checkedAt >= gap) checkedAt = now;
+  setTilt(!allowed || (gap && now - checkedAt > CHECK_MS) ? 0 : now < quickUntil ? QUICK : SLOW);
   reportBattery(now, off);
 }
 
-async function setTilt(on) {
-  if (!bridge || settingTilt || tiltOn === on) return;
+async function setTilt(pace) {
+  if (!bridge || settingTilt || tilt === pace) return;
   settingTilt = true;
-  if (await tell(bridge.imuControl(on, 300))) {
-    if (on) look = createLook(); // the old resting tilt means nothing now
-    tiltOn = on;
+  if (await tell(bridge.imuControl(pace > 0, pace || SLOW))) {
+    if (!tilt) look = createLook(); // the old resting tilt means nothing now
+    tilt = pace;
   }
   settingTilt = false;
 }
 
 async function reportBattery(now, off) {
-  const status = { ...wear.status(), off, tilt: Boolean(tiltOn) };
+  const status = { ...wear.status(), off, tilt: hub.tilt !== false, still: still.checkEvery() / 1000 };
   const key = JSON.stringify(status);
   if (status.level === undefined || reporting || (key === reported && now - reportedAt < BATTERY_MS)) return;
   reporting = true;
   const sent = used;
-  used = { lit: 0, mic: 0, tilt: 0, all: 0 };
+  used = { lit: 0, mic: 0, tilt: 0, all: 0, reads: 0 };
   try {
     await call("/glasses/battery", { body: JSON.stringify({ ...status, used: sent }), timeout: 5000 });
     reported = key;
@@ -271,19 +339,26 @@ let retry = null;
 async function wanted() {
   if (asleep) return { page: "blank", texts: { blank: " " }, tiles: [] };
   const now = Date.now();
+  const home = showing === "home" || !hub.screen;
+  const timer = timerLabel(hub.alerts?.timers, now);
+  const corner = hasCorner(home ? "home" : showing, hub.screen);
+  const alerts = home ? alertLines(hub.alerts) : now < needsUntil ? alertLines({ waiting: needsThem() }) : null;
   const s = strip({
-    note: local.problem || (hub.noteId !== local.hiddenNote && hub.note) || "",
+    note: local.problem || (noteUp() && hub.note) || "",
     // Until the Mac has the new words, heard and doing are still the last turn's
     ...(hub.thinking ? { heard: hub.heard, doing: hub.doing } : {}),
-    thinking: hub.thinking || waitingForWords,
-    nudge: hub.nudge?.id !== local.seenNudge ? hub.nudge : null,
-    listening: local.listening, offline: local.offline,
+    thinking: working(), listening: local.listening, held: ears?.held(), offline: local.offline,
+    alerts, timer: corner || cover ? "" : timer,
   }, Math.floor(now / 1000));
+  const quiet = !cover && alerts && s.words === alerts.words ? alerts.seen : [];
+  for (const id of onStrip.keys()) if (!quiet.includes(id) && onStrip.get(id) < SEEN_S) onStrip.delete(id);
+  for (const id of quiet) if (!onStrip.has(id)) onStrip.set(id, 0);
   const texts = { mark: s.mark, words: s.words };
-  if (!alert && showing === "screen" && hub.screen && ["text", "list"].includes(hub.screen.kind)) {
+  if (!cover && !home && ["text", "list", "review"].includes(hub.screen.kind)) {
     return { page: "text", texts: { ...textPage(hub.screen), ...texts }, tiles: [] };
   }
-  const view = { showing: hub.screen ? showing : "home", screen: hub.screen, home: hub.home, picture: local.picture, alert, blink: alert && now - alert.since < 8000 && Math.floor((now - alert.since) / 1000) % 2 === 1 };
+  const blink = cover && now - cover.since < 8000 && Math.floor((now - cover.since) / 1000) % 2 === 1;
+  const view = { showing: home ? "home" : showing, screen: hub.screen, home: hub.home, picture: local.picture, alert: cover, blink, timer: corner ? timer : "" };
   return { page: "picture", texts, tiles: await tiles(view, now) };
 }
 
@@ -302,12 +377,12 @@ async function draw() {
       dirty = false;
       const want = await wanted();
       showOnPhone(want);
-      const showingAlert = alert;
+      const up = cover;
       if (bridge) ok = await push(want);
-      // Tell the Mac it's really on the lens; otherwise it sends a text instead
-      if (bridge && ok && showingAlert && !showingAlert.confirmed && !dirty) {
-        showingAlert.confirmed = true;
-        call("/glasses/warned", { body: JSON.stringify({ key: showingAlert.key }) }).catch(() => (showingAlert.confirmed = false));
+      // Tell the Mac it's really on the lens of someone wearing it; otherwise it sends a text too
+      if (bridge && ok && up && !up.confirmed && !dirty && !still.checkEvery()) {
+        up.confirmed = true;
+        call("/glasses/warned", { body: JSON.stringify({ key: up.key }) }).catch(() => (up.confirmed = false));
       }
     }
   } catch (e) {
@@ -365,30 +440,43 @@ function showOnPhone({ page, texts }) {
 }
 
 // ── Talking ─────────────────────────────────────────────────────────────────
-
 //
 // A conversation is: listen, send, wait for the answer, listen again. It ends
-// after a stretch of quiet, a goodbye, or a double-tap. The mic is only on
-// while the lens shows the listening mark.
+// after a stretch of quiet, a goodbye, or the lens going dark. The mic is only
+// on while the lens shows the listening mark.
+//
+// After a pause sends what they said, the mic stays on a moment longer. If they
+// weren't finished, the rest goes after it as part of the same request.
 
 const MAX_MISSES = 2;
+const TAIL_MS = 2500;
 let ears = null; // non-null while the mic is on
+let tail = false; // it's only on in case they weren't finished
+let heardAt = 0; // last audio from the mic
 let talkTimer = null;
 let talking = false; // in a conversation
 let waitingFor = 0; // turn whose answer reopens the mic
-let waitingForWords = false; // sent the audio, not yet told what was said
+let sending = 0; // sent the audio, not yet told what was said
 let misses = 0;
+
+const working = () => hub.thinking || sending > 0;
+
+function newEars(opts) {
+  clearTimeout(talkTimer);
+  talkTimer = setTimeout(() => sendUtterance(), MAX_TALK_MS);
+  heardAt = Date.now();
+  return (ears = createEars(opts));
+}
 
 async function listen() {
   if (ears) return;
-  const mine = (ears = createEars());
+  const mine = newEars();
+  tail = false;
   waitingFor = 0;
   local.listening = true;
   local.problem = "";
   usedAt = Date.now();
-  wake();
-  // Wall clock as well as audio time, in case the mic goes silent on us
-  talkTimer = setTimeout(() => finishUtterance(), MAX_TALK_MS);
+  wake(true);
   const ok = await bridge.audioControl(true).catch(() => false);
   if (!ok && ears === mine) endConversation("Microphone unavailable");
 }
@@ -401,7 +489,7 @@ async function micOff() {
 }
 
 function startConversation() {
-  alert = null;
+  clearCover();
   talking = true;
   misses = 0;
   return listen();
@@ -410,37 +498,58 @@ function startConversation() {
 function endConversation(problem = "") {
   talking = false;
   waitingFor = 0;
-  waitingForWords = false;
   if (problem) local.problem = problem; // otherwise the last reply stays up
   const off = ears ? micOff() : null;
   if (!asleep) wake();
   return off;
 }
 
-async function finishUtterance() {
-  if (!ears) return;
-  if (!ears.heardSpeech()) return endConversation();
-  const audio = new Blob(ears.audio());
-  waitingForWords = true;
+/** Turns an unused tail into an ordinary turn. @returns whether it did */
+function freshen() {
+  if (!tail || !ears || ears.heardSpeech()) return false;
+  newEars();
+  tail = false;
+  waitingFor = 0;
+  draw();
+  return true;
+}
+
+/** They'd finished after all; wait for the answer. */
+async function endTail() {
   const off = micOff();
+  draw();
+  await off;
+  listenAgain();
+}
+
+/** @param paused a pause ended it, so they may not be finished */
+async function sendUtterance(paused = false) {
+  if (!ears) return;
+  const more = tail;
+  if (!ears.heardSpeech()) return more ? endTail() : endConversation();
+  const audio = new Blob(ears.audio());
+  sending++;
+  workSince = Date.now();
+  let off;
+  if (paused) {
+    newEars({ quietMs: TAIL_MS });
+    tail = true;
+  } else off = micOff();
   draw();
   await off;
   try {
     const heard = await call("/glasses/audio", {
       body: audio,
-      headers: {
-        "content-type": "application/octet-stream",
-        "x-showing": showing,
-      },
-    });
+      headers: { "content-type": "application/octet-stream", "x-showing": showing, ...(more ? { "x-more": "1" } : {}) },
+    }).finally(() => sending--);
     misses = 0;
-    waitingForWords = false;
     if (heard.end) return endConversation();
-    if (talking && !ears) waitingFor = heard.turn;
+    if (talking && (!ears || tail)) waitingFor = heard.turn;
     listenAgain(); // the answer may already be in
   } catch (e) {
-    waitingForWords = false;
-    if (e.status === 422 && talking && ++misses < MAX_MISSES) return listen();
+    if (!hub.thinking) workSince = 0;
+    if (more) return draw(); // the first part got through
+    if (e.status === 422 && talking && ++misses < MAX_MISSES) return ears ? freshen() : listen();
     endConversation(e.status ? e.message : "Couldn't reach the Mac");
   }
 }
@@ -451,40 +560,65 @@ function listenAgain() {
 
 // ── Input ───────────────────────────────────────────────────────────────────
 
+/** A tap, or the iPhone's button: talk, or send what's been said. */
+function press() {
+  if (!bridge) return;
+  still.touched();
+  return ears && !freshen() ? sendUtterance() : startConversation();
+}
+
 function onEvent(event) {
   if (event.audioEvent) {
+    heardAt = Date.now();
     const verdict = ears?.hear(event.audioEvent.audioPcm);
-    if (verdict === "done") finishUtterance();
-    if (verdict === "quiet") endConversation();
+    if (verdict === "done") sendUtterance(true);
+    if (verdict === "quiet") tail ? endTail() : endConversation();
     return;
   }
   const input = event.sysEvent ?? event.textEvent;
   if (!input) return;
   // The host drops zero-valued fields, so a click can arrive with no eventType
   const type = input.eventType ?? Ev.CLICK_EVENT;
-  if ([Ev.CLICK_EVENT, Ev.DOUBLE_CLICK_EVENT, Ev.LONG_PRESS_EVENT].includes(type)) wear.used();
+  if ([Ev.CLICK_EVENT, Ev.DOUBLE_CLICK_EVENT, Ev.LONG_PRESS_EVENT].includes(type)) {
+    wear.used();
+    still.touched();
+  }
   switch (type) {
     case Ev.IMU_DATA_REPORT: {
       const { x = 0, y = 0, z = 0 } = input.imuData ?? {};
+      used.reads++;
+      still.read(x, y, z);
       const lifted = look(x, y, z);
       if (!lifted || wear.off()) return;
+      if (lifted === "maybe") {
+        quickUntil = Date.now() + 2000;
+        return setTilt(QUICK);
+      }
+      quickUntil = 0;
       // Axes are undocumented; the numbers let us tune this from real use
       if (asleep) call("/glasses/look", { body: JSON.stringify(lifted) }).catch(() => {});
       return wake(true);
     }
     case Ev.CLICK_EVENT:
-      if (ears) return finishUtterance();
-      return startConversation();
-    case Ev.LONG_PRESS_EVENT:
-      return startConversation();
-    case Ev.LONG_PRESS_RELEASE_EVENT:
-      // Talked while holding: send now. Just held briefly: keep listening hands-free.
-      return ears?.heardSpeech() ? finishUtterance() : undefined;
+      return clearCover() ? wake(true) : press();
     case Ev.DOUBLE_CLICK_EVENT:
-      if (talking) return endConversation();
-      return bridge.shutDownPageContainer(1);
+      clearCover();
+      return sleep();
+    case Ev.LONG_PRESS_EVENT:
+      freshen();
+      startConversation();
+      return ears?.hold(true);
+    case Ev.LONG_PRESS_RELEASE_EVENT:
+      if (!ears?.held()) return;
+      ears.hold(false);
+      // Held only briefly: keep listening hands-free
+      return ears.heardSpeech() ? sendUtterance() : draw();
+    case Ev.SCROLL_TOP_EVENT:
+    case Ev.SCROLL_BOTTOM_EVENT:
+      if (asleep || cover || showing !== "screen") return;
+      return post("/glasses/page", { to: type === Ev.SCROLL_TOP_EVENT ? "back" : "next" });
     case Ev.FOREGROUND_EXIT_EVENT: // the glasses' own menu closed; we're still up
-      tiltOn = null; // it may have been switched off; the next tick puts it back
+      tilt = null; // it may have been switched off; the next tick puts it back
       return;
     case Ev.ABNORMAL_EXIT_EVENT:
     case Ev.SYSTEM_EXIT_EVENT:

@@ -35,6 +35,9 @@ const config = isNew
     }
   : JSON.parse(readFileSync(file, "utf8"));
 
+// Narrow ones: coding agents may only raise alerts, the iPhone button may only start and stop the mic
+config.alertToken ??= crypto.randomBytes(32).toString("base64url");
+config.pressToken ??= crypto.randomBytes(32).toString("base64url");
 if (values.owner) config.owner = values.owner;
 if (values["reply-to"]) config.replyTo = values["reply-to"];
 if (values["whisper-model"]) config.whisperModel = resolve(values["whisper-model"]);
@@ -52,6 +55,8 @@ if (values.url) {
   console.log(`  Token: ${config.token}`);
   console.log(`\nGlasses app (contains your token, keep it private):`);
   console.log(`  ${base}/app/?t=${config.token}`);
+  console.log(`\niPhone Action button, a Shortcut with one "Get Contents of URL" step (also private):`);
+  console.log(`  ${base}/glasses/press/${config.pressToken}`);
 } else {
   console.log(`\nRestart the daemon, start a tunnel to 127.0.0.1:${config.port}, then run:`);
   console.log(`  igloo glasses --url https://<tunnel-host>`);

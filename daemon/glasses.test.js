@@ -9,8 +9,10 @@ import { normalizeScreen, screenToText } from "./screens.js";
 import { readTasks, tidyEvents, createHome } from "./home.js";
 import { createEars } from "../glasses/ears.js";
 import { createLook } from "../glasses/look.js";
+import { createStill } from "../glasses/still.js";
+import { createAlerts } from "./alerts.js";
 import { createWear } from "../glasses/wear.js";
-import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown, stepOf, confirmPage, amount, shares } from "../glasses/view.js";
+import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown, stepOf, confirmPage, amount, shares, alertLines, timerLabel, takeovers, inMeeting } from "../glasses/view.js";
 
 const open = [];
 after(() => open.forEach((s) => { s.closeAllConnections(); s.close(); }));
@@ -18,7 +20,7 @@ after(() => open.forEach((s) => { s.closeAllConnections(); s.close(); }));
 async function hub(runTurn, events = async () => [], igloo) {
   const g = createGlasses({
     igloo,
-    config: { port: 0, token: "phone", agentToken: "agent", owner: "me" },
+    config: { port: 0, token: "phone", agentToken: "agent", alertToken: "alerts", pressToken: "press", owner: "me" },
     codeDir: new URL("..", import.meta.url).pathname,
     runTurn: (p, onTool) => runTurn(p, api, onTool),
     events,
@@ -33,7 +35,7 @@ async function hub(runTurn, events = async () => [], igloo) {
   const api = async (path, body, token = "phone") => {
     const r = await fetch(base + path, {
       method: body ? "POST" : "GET",
-      headers: { authorization: `Bearer ${token}` },
+      headers: { authorization: `Bearer ${token}`, "x-showing": "screen" },
       body: body && JSON.stringify(body),
     });
     return { status: r.status, data: await r.json() };
@@ -150,15 +152,15 @@ test("a short reply keeps the list up; a long one replaces it", async () => {
   assert.equal(s.screen.body, reply);
 });
 
-test("the agent can go home and nudge, the phone can't", async () => {
+test("the agent can go home and leave an alert, the phone can't", async () => {
   const api = await hub(async () => "ok");
   await api("/glasses/screen", LIST, "agent");
   assert.equal((await api("/glasses/home", {}, "phone")).status, 401);
   assert.equal((await api("/glasses/home", {}, "agent")).status, 200);
-  await api("/glasses/nudge", { text: "Auth agent needs an answer" }, "agent");
+  await api("/glasses/nudge", { level: "needs", title: "Auth agent needs an answer" }, "agent");
   const { data } = await api("/glasses/state?rev=0");
   assert.equal(data.screen, null);
-  assert.equal(data.nudge.text, "Auth agent needs an answer");
+  assert.equal(data.alerts.waiting[0].title, "Auth agent needs an answer");
 });
 
 test("bad screens are refused with a reason", () => {
@@ -192,9 +194,6 @@ test("look up: recent screen, then home, unless it's still in use", () => {
   assert.equal(at(list, 90), "screen");
   assert.equal(at(list, 1, 121), "home");
   assert.equal(at({ ...list, items: [{ done: true }] }, 6), "home");
-  assert.equal(at({ kind: "timer", endsAt: now + MIN }, 300), "screen");
-  assert.equal(at({ kind: "timer", endsAt: now - MIN }, 300), "screen");
-  assert.equal(at({ kind: "timer", endsAt: now - 6 * MIN }, 300), "home");
 });
 
 test("lists and long text page, and numbers carry on", () => {
@@ -312,22 +311,24 @@ test("calendar: no all-day or declined events, and duplicates merge", () => {
   assert.deepEqual(tidyEvents([e("A"), e("A"), e("B", { my_status: "declined" }), e("C", { is_all_day: true })]).map((x) => x.title), ["A"]);
 });
 
+const lifted = (v) => typeof v === "object";
 test("look: a held lift counts once, a jolt or slow drift doesn't", () => {
   const look = createLook();
-  const g = (deg, t) => Boolean(look(Math.sin((deg * Math.PI) / 180), 0, Math.cos((deg * Math.PI) / 180), t));
+  const g = (deg, t) => lifted(look(Math.sin((deg * Math.PI) / 180), 0, Math.cos((deg * Math.PI) / 180), t));
   let t = 0;
   const feedLook = (degs) => degs.map((d) => g(d, (t += 300)));
-  assert.ok(feedLook([0, 0, 1, 25, 0, 0]).every((v) => !v));
-  assert.equal(feedLook([22, 23, 23, 23, 23]).filter(Boolean).length, 1);
-  assert.equal(feedLook([0, 0, 24, 24]).filter(Boolean).length, 1);
+  assert.ok(feedLook([0, 0, 1, 40, 0, 0]).every((v) => !v));
+  assert.equal(feedLook([19, 19, 19, 0, 0, 0, 0, 0, 0]).filter(Boolean).length, 0, "an accidental lift");
+  assert.equal(feedLook([46, 46, 46, 46]).filter(Boolean).length, 1);
+  assert.equal(feedLook([0, 0, 47, 47]).filter(Boolean).length, 1);
   feedLook([0]);
   assert.ok(feedLook(Array.from({ length: 200 }, (_, i) => i / 5)).every((v) => !v));
 });
 
-test("look: readings from real wear wake on up, not on down or back to level", () => {
+for (const pace of [300, 1000]) test(`look: readings from real wear wake on up, not on down or back to level, every ${pace}ms`, () => {
   const look = createLook();
   let t = 0;
-  const hold = (v, n) => Array.from({ length: n }, () => Boolean(look(...v, (t += 300)))).filter(Boolean).length;
+  const hold = (v, n) => Array.from({ length: n }, () => lifted(look(...v, (t += pace)))).filter(Boolean).length;
   const desk = [-0.415, -0.103, 0.889];
   const phone = [-0.757, 0.02, 0.6];
   hold(desk, 20);
@@ -338,18 +339,20 @@ test("look: readings from real wear wake on up, not on down or back to level", (
   hold(desk, 5);
   hold(phone, 5);
   assert.equal(hold([0.475, -0.184, 0.855], 5), 1); // straight from phone to looking up
+  hold(desk, 20);
+  assert.equal(hold([0.614, 0.735, 0.276], 5) + hold([0.69, 1.218, 0.219], 5), 0, "in a hand, on its side");
+  assert.equal(hold([0.5, 0.1, -0.85], 5), 0, "upside down");
 });
 
 test("the strip's mark appears only when there's something to say", () => {
   assert.deepEqual(strip({}), { mark: " ", words: " " });
-  assert.equal(strip({ nudge: { text: "Hi" } }).words, "Hi");
   assert.equal(strip({ thinking: true, heard: "add milk", doing: "Saving that" }).words, '"add milk"\nSaving that');
   assert.equal(doingLabel("mcp__imsg__send_message"), "Sending a text");
   assert.equal(doingLabel("SomethingNew"), "Working on it");
 });
 
 test("the last reply stays visible while listening", () => {
-  assert.equal(strip({ note: "Added.", listening: true }).words, "Added.");
+  assert.equal(strip({ note: "Added.", listening: true }).words, "Listening\nAdded.");
   assert.equal(strip({ listening: true }).words, "Listening");
 });
 
@@ -379,9 +382,9 @@ test("ears: a pause ends an utterance, a short gap doesn't", () => {
   assert.equal(feed(e, 4000, 800), null);
   assert.equal(feed(e, 20, 600), null);
   assert.equal(feed(e, 4000, 500), null);
-  assert.equal(feed(e, 20, 5000), "done@1000");
+  assert.equal(feed(e, 20, 5000), "done@1500");
   const ms = e.audio().reduce((n, c) => n + c.byteLength, 0) / 32;
-  assert.equal(ms, 500 + 800 + 600 + 500 + 1000); // leading silence trimmed to the pre-roll
+  assert.equal(ms, 500 + 800 + 600 + 500 + 1500); // leading silence trimmed to the pre-roll
 });
 
 test("ears: silence, a bump and steady noise all time out as quiet", () => {
@@ -421,9 +424,9 @@ test("battery reports are logged, and look up can be switched by voice", async (
   const dir = mkdtempSync(join(tmpdir(), "igloo-"));
   mkdirSync(join(dir, "daemon"));
   const api = await hub(async () => "asked", undefined, dir);
-  assert.equal((await api("/glasses/battery", { level: 80, worn: true, off: false, tilt: true, evil: "x", used: { all: 300.4, lit: 20, mic: 3, tilt: 300 } })).status, 200);
+  assert.equal((await api("/glasses/battery", { level: 80, worn: true, off: false, tilt: true, still: 20, evil: "x", used: { reads: 12.2, all: 300.4, lit: 20, mic: 3, tilt: 300 } })).status, 200);
   const { at, ...entry } = JSON.parse(readFileSync(join(dir, "daemon/battery.log"), "utf8"));
-  assert.deepEqual(entry, { level: 80, worn: true, off: false, tilt: true, allS: 300, litS: 20, micS: 3, tiltS: 300 });
+  assert.deepEqual(entry, { level: 80, worn: true, off: false, tilt: true, still: 20, reads: 12, allS: 300, litS: 20, micS: 3, tiltS: 300 });
   for (const [t, want] of [["Turn off look up.", "tilt off"], ["Turn look up on", "tilt on"], ["tilt off", "tilt off"], ["Turn on tilt detection", "tilt on"],
     ["look up the weather", null], ["look up", null], ["turn off the lights", null]]) assert.equal(localCommand(t), want, t);
   await api("/v1/chat/completions", say("turn off look up"));
@@ -490,4 +493,160 @@ test("amounts read naturally and shares add up", () => {
   assert.equal(total, 24);
   assert.deepEqual(parts.map((p) => p.value), [9, 5, 4, 3, 3]);
   assert.equal(parts.at(-1).label, "Other");
+});
+
+test("ears: held, no pause ends it; let go, a pause does", () => {
+  const e = createEars();
+  e.hold(true);
+  feed(e, 4000, 500);
+  assert.equal(feed(e, 20, 60_000), null);
+  e.hold(false);
+  assert.equal(feed(e, 20, 5000), "done@1500");
+});
+
+test("still: put down after two minutes without moving, and a nudge undoes it", () => {
+  const s = createStill();
+  let t = 0;
+  const lie = (ms, jitter = 0.01) => { for (const end = t + ms; t < end; t += 1000) s.read(0.1 + (t % 2000 ? jitter : 0), 0, 0.99, t); return s.checkEvery(); };
+  assert.equal(s.checkEvery(), 0);
+  assert.equal(lie(10 * MIN, 0.05), 0, "a head is never this still");
+  assert.equal(lie(1.5 * MIN), 0);
+  assert.equal(lie(MIN), 20_000);
+  assert.equal(lie(9 * MIN), 60_000);
+  s.touched(t);
+  assert.equal(s.checkEvery(), 0);
+  lie(3 * MIN);
+  assert.equal(s.read(0.3, 0, 0.9, t), true);
+  assert.equal(s.checkEvery(), 0);
+});
+
+test("a circle only ever means the mic is on", () => {
+  for (const state of [{}, { note: "Hi" }, { thinking: true }, { offline: true }, { alerts: { needs: true, words: "x" } }])
+    for (let f = 0; f < 4; f++) assert.ok(!/[●○]/.test(strip(state, f).mark), JSON.stringify(state));
+  assert.equal(strip({ listening: true, thinking: true }).mark, "●");
+});
+
+test("alert lines: what needs them first, quiet ones under it, and how many more", () => {
+  const a = (id, level, title, detail = "") => ({ id, level, title, detail });
+  const one = alertLines({ waiting: [a(1, "needs", "igloo agent needs you", "Run the migration?"), a(2, "needs", "b"), a(3, "needs", "c")] });
+  assert.equal(one.words, "igloo agent needs you   +2\nRun the migration?");
+  const mixed = alertLines({ waiting: [a(1, "needs", "igloo agent needs you", "Run it?"), a(9, "fyi", "Build done")], reviews: [{ title: "Email review", needs: 3 }] });
+  assert.equal(mixed.words, "igloo agent needs you: Run it?\nEmail review ready, 3 need you   +1");
+  assert.deepEqual(mixed.seen, [], "the build line isn't up, so it hasn't been seen");
+  const quiet = alertLines({ waiting: [a(9, "fyi", "Build done"), a(8, "fyi", "Rice timer done"), a(7, "fyi", "x")] });
+  assert.deepEqual([quiet.needs, quiet.words, quiet.seen], [false, "Build done\nRice timer done   +1", [9, 8]]);
+  assert.equal(alertLines({}).words, "");
+  for (const l of alertLines({ waiting: [a(1, "needs", "t".repeat(60), "d".repeat(120)), a(2, "needs", "b")] }).words.split("\n")) assert.ok(l.length <= 52);
+});
+
+test("alerts: kept through a restart, one per key, cleared ones listed for a day", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "igloo-")), "alerts.json");
+  let a = createAlerts({ file });
+  a.add({ key: "agent:1", level: "needs", title: "Old question" });
+  a.add({ key: "agent:1", level: "needs", title: "New question" });
+  a.add({ level: "fyi", title: "Build done" });
+  a = createAlerts({ file });
+  assert.deepEqual(a.waiting().map((x) => x.title), ["New question", "Build done"]);
+  a.seen(a.waiting().map((x) => x.id));
+  assert.deepEqual(a.waiting().map((x) => x.title), ["New question"], "seeing it doesn't clear what needs them");
+  assert.equal(a.clear((x) => x.key === "agent:1"), 1);
+  assert.equal(a.waiting().length, 0);
+  assert.equal(a.recent().length, 2);
+  assert.throws(() => a.add({ level: "loud", title: "x" }), /level/);
+});
+
+test("timers: small while running, take over when done, text only if the lens didn't show it", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const texts = [];
+  const a = createAlerts({ remind: (x) => texts.push(x) });
+  a.startTimer("Rice", 8);
+  assert.equal(timerLabel(a.forLens().timers, Date.now()), "Rice 8 min");
+  assert.deepEqual(takeovers(null, a.forLens().timers, Date.now()), []);
+  t.mock.timers.tick(7.5 * MIN);
+  assert.equal(timerLabel(a.forLens().timers, Date.now()), "Rice 0:30");
+  t.mock.timers.tick(MIN / 2);
+  const [done] = takeovers(null, a.forLens().timers, Date.now());
+  assert.equal(done.title, "Rice");
+  assert.equal(a.waiting()[0].level, "fyi");
+  a.confirm(done.key);
+  t.mock.timers.tick(MIN / 2);
+  assert.deepEqual(texts, []);
+  a.dismiss(done.key);
+  assert.deepEqual([a.waiting().length, a.forLens().timers.length], [0, 0]);
+  a.startTimer("Tea", 1);
+  t.mock.timers.tick(MIN);
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(texts, ["Tea timer is done."]);
+  a.startTimer("Eggs", 5);
+  assert.equal(a.stopTimers(), 1);
+  t.mock.timers.tick(10 * MIN);
+  assert.equal(texts.length, 1);
+});
+
+test("a meeting wins over a finished timer, and long blocks don't count as meetings", () => {
+  const now = Date.now();
+  const home = { events: [{ title: "Sam", start: now + MIN, end: now + 31 * MIN }] };
+  assert.deepEqual(takeovers(home, [{ id: "x", title: "Rice", endsAt: now - 1000 }], now).map((c) => c.kind), ["meeting", "timer"]);
+  assert.equal(inMeeting(home, now + 2 * MIN), true);
+  assert.equal(inMeeting({ events: [{ start: now - MIN, end: now + 300 * MIN }] }, now), false);
+});
+
+test("alerts by voice: list, clear by number, clear, what did I miss", async () => {
+  let asked = 0;
+  const api = await hub(async () => (asked++, "ok"));
+  const put = (level, title) => api("/glasses/nudge", { level, title }, "agent");
+  const after = async (text) => (await api("/glasses/say", { text }), (await api("/glasses/state?rev=0")).data);
+  await put("needs", "One"); await put("needs", "Two"); await put("needs", "Three"); await put("fyi", "Quiet");
+  let s = await after("Show alerts.");
+  assert.deepEqual(s.screen.items.map((i) => i.text), ["Three", "Two", "One", "Quiet"]);
+  s = await after("clear two");
+  assert.deepEqual(s.alerts.waiting.map((a) => a.title), ["Three", "One", "Quiet"]);
+  assert.deepEqual(s.screen.items.map((i) => i.text), ["Three", "One", "Quiet"], "the list follows");
+  s = await after("clear that");
+  assert.deepEqual(s.alerts.waiting.map((a) => a.title), ["One", "Quiet"]);
+  s = await after("clear all");
+  assert.equal(s.alerts.waiting.length, 0);
+  s = await after("What did I miss?");
+  assert.equal(s.screen.items.length, 4);
+  assert.equal(asked, 0);
+  await after("clear my afternoon");
+  await settled(api);
+  assert.equal(asked, 1, "that one's for the agent");
+});
+
+test("reviews: quiet until asked for, needs first, numbering carries on, done from either side", async () => {
+  const api = await hub(async (p) => (assert.match(p, /Email review/), "Sent both."));
+  const needs = ["Sam: lunch Friday?", "Rippling: approve payroll by 5pm", "Dana wants the deck. " + "long ".repeat(25)];
+  await api("/glasses/review", { title: "Email review", needs, rest: Array.from({ length: 12 }, (_, i) => `Newsletter ${i}`) }, "agent");
+  let s = (await api("/glasses/state?rev=0")).data;
+  assert.equal(s.screen, null);
+  assert.deepEqual(s.alerts.reviews, [{ title: "Email review", needs: 3 }]);
+  await api("/glasses/say", { text: "show the review" });
+  s = (await api("/glasses/state?rev=0")).data;
+  const all = Array.from({ length: pageCount(s.screen) }, (_, page) => textPage({ ...s.screen, page }));
+  assert.match(all[0].title, /Email review   3 need you   1\//);
+  assert.ok(all.every((p) => p.body.split("\n").length <= 6));
+  assert.ok(all.some((p) => p.body.includes("4.  Newsletter 0") && p.title.includes("just to know")));
+  assert.ok(all.some((p) => p.body.includes("15.  Newsletter 11")));
+  await api("/glasses/page", { to: "next" });
+  assert.equal((await api("/glasses/state?rev=0")).data.screen.page, 1);
+  await api("/glasses/say", { text: "yes to one and two" });
+  await settled(api);
+  assert.equal((await api("/glasses/review-done", { title: "Email review" }, "agent")).status, 200);
+  s = (await api("/glasses/state?rev=0")).data;
+  assert.deepEqual([s.screen, s.alerts.reviews], [null, []]);
+});
+
+test("each secret opens only its own door", async () => {
+  const api = await hub(async () => "ok");
+  assert.equal((await api("/glasses/press/press", null, "")).status, 200);
+  assert.equal((await api("/glasses/state?rev=0")).data.presses, 1);
+  assert.equal((await api("/glasses/press/phone", null, "")).status, 401);
+  const alert = { key: "agent:1", level: "needs", title: "Needs you" };
+  assert.equal((await api("/glasses/alert", alert, "agent")).status, 401);
+  assert.equal((await api("/glasses/alert", alert, "alerts")).status, 200);
+  assert.equal((await api("/glasses/state?rev=0")).data.alerts.waiting.length, 1);
+  await api("/glasses/alert", { key: "agent:1", clear: true }, "alerts");
+  assert.equal((await api("/glasses/state?rev=0")).data.alerts.waiting.length, 0);
+  for (const path of ["/glasses/screen", "/glasses/say", "/glasses/review"]) assert.equal((await api(path, LIST, "alerts")).status, 401);
 });
