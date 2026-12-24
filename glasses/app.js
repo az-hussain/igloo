@@ -1,5 +1,5 @@
 import { waitForEvenAppBridge, OsEventTypeList as Ev } from "@evenrealities/even_hub_sdk";
-import { recall, textPage, strip, DEFAULT_STAY_S } from "./view.js";
+import { recall, textPage, strip, headsUp, DEFAULT_STAY_S } from "./view.js";
 import { tiles, mirror, TILES, W, H } from "./draw.js";
 import { createEars } from "./ears.js";
 import { createLook } from "./look.js";
@@ -7,6 +7,7 @@ import { createLook } from "./look.js";
 const token = new URLSearchParams(location.search).get("t") || "";
 const MAX_TALK_MS = 30_000;
 const FORGET_NOTE_MS = 5 * 60_000;
+const NOTE_MS = 30_000; // on a screen that stays lit
 const $ = (id) => document.getElementById(id);
 
 // What the Mac last told us, plus what only this app knows
@@ -64,12 +65,16 @@ function take(s, first) {
     return wake();
   }
   if (s.hides !== old.hides) {
+    alert = null;
     showing = "home";
     local.hiddenNote = s.noteId;
     return sleep();
   }
   if (s.thinking || s.noteId !== old.noteId) usedAt = now;
-  if (s.noteId !== old.noteId) local.problem = "";
+  if (s.noteId !== old.noteId) {
+    local.problem = "";
+    noteAt = now;
+  }
   if (s.screen?.id !== old.screen?.id) {
     showing = s.screen ? "screen" : "home";
     usedAt = now;
@@ -105,6 +110,11 @@ let sleptAt = 0;
 let usedAt = 0; // last time they talked or the screen changed
 let glanced = false; // woken by a look, so what's up has been seen
 
+// Two minutes before a meeting this covers whatever is up, dark or not, until
+// the meeting starts or they touch or talk
+let alert = null;
+const alerted = new Set();
+
 const stayMs = (screen) => (screen?.stay ?? DEFAULT_STAY_S) * 1000;
 const busy = () => talking || local.listening || hub.thinking;
 
@@ -121,6 +131,7 @@ function wake(looked = false) {
 }
 
 let noteAtSleep = 0;
+let noteAt = 0;
 function sleep() {
   if (glanced && hub.nudge) local.seenNudge = hub.nudge.id;
   noteAtSleep = hub.noteId;
@@ -140,9 +151,28 @@ function tick() {
     asleep = false;
     wake();
   }
+  const soon = headsUp(hub.home, now);
+  if (soon && !alerted.has(soon.key)) {
+    alerted.add(soon.key);
+    alert = { ...soon, since: now };
+    if (asleep) wake();
+  }
+  if (alert && now > alert.start + 5000) {
+    alert = null;
+    wake();
+  }
+  if (busy()) noteAt = Math.max(noteAt, now - 10_000); // don't pull a reply away mid-conversation
+  if (!asleep && hub.note && local.hiddenNote !== hub.noteId && now - noteAt > NOTE_MS) {
+    local.hiddenNote = hub.noteId;
+    draw();
+  }
   const newMinute = Math.floor(now / 60_000) !== Math.floor(lastTick / 60_000);
   lastTick = now;
   if (asleep) return;
+  if (alert) {
+    awakeUntil = Math.max(awakeUntil, now + 2000);
+    if (now - alert.since < 9000 || Math.floor(now / 10_000) !== Math.floor((now - 1000) / 10_000)) draw();
+  }
   if (busy()) awakeUntil = Math.max(awakeUntil, now + 10_000);
   if (now > awakeUntil && !hub.keep) return sleep();
   if (newMinute || hub.thinking || (timer && showing === "screen" && now < timer.endsAt + 1000)) draw();
@@ -184,10 +214,10 @@ async function wanted() {
     listening: local.listening, offline: local.offline,
   }, Math.floor(now / 1000));
   const texts = { mark: s.mark, words: s.words };
-  if (showing === "screen" && hub.screen && ["text", "list"].includes(hub.screen.kind)) {
+  if (!alert && showing === "screen" && hub.screen && ["text", "list"].includes(hub.screen.kind)) {
     return { page: "text", texts: { ...textPage(hub.screen), ...texts }, tiles: [] };
   }
-  const view = { showing: hub.screen ? showing : "home", screen: hub.screen, home: hub.home, picture: local.picture };
+  const view = { showing: hub.screen ? showing : "home", screen: hub.screen, home: hub.home, picture: local.picture, alert, blink: alert && now - alert.since < 8000 && Math.floor((now - alert.since) / 1000) % 2 === 1 };
   return { page: "picture", texts, tiles: await tiles(view, now) };
 }
 
@@ -206,7 +236,13 @@ async function draw() {
       dirty = false;
       const want = await wanted();
       showOnPhone(want);
+      const showingAlert = alert;
       if (bridge) ok = await push(want);
+      // Tell the Mac it's really on the lens; otherwise it sends a text instead
+      if (bridge && ok && showingAlert && !showingAlert.confirmed && !dirty) {
+        showingAlert.confirmed = true;
+        call("/glasses/warned", { body: JSON.stringify({ key: showingAlert.key }) }).catch(() => (showingAlert.confirmed = false));
+      }
     }
   } catch (e) {
     console.error(`draw: ${e.message}`);
@@ -299,6 +335,7 @@ async function micOff() {
 }
 
 function startConversation() {
+  alert = null;
   talking = true;
   misses = 0;
   return listen();

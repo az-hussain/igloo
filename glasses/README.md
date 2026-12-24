@@ -13,9 +13,14 @@ Served by the daemon (`daemon/glasses.js`) on `127.0.0.1:8790`. No build step.
 in the Even Hub tab. It's voice only: tap or hold to talk, double-tap to stop or exit.
 QR installs stop when the phone locks; a Beta build is the next step for all-day use.
 
-**Home** shows time to the next meeting, today's timeline and tasks left. Meetings come
+**Home** shows time to the next meeting, a bar that burns down to it with later meetings
+beside it, and today's open tasks. In the evening it looks ahead to the next day with meetings. Meetings come
 straight from Superhuman (`igloo superhuman` to sign in; no Claude involved). For tasks, set
-`tasksDir` in `.claude/glasses.json` to a folder of `YYYY-MM.md` files with `### YYYY-MM-DD` headings.
+`tasksDir` in `.claude/glasses.json` to a folder of `YYYY-MM.md` files with `### YYYY-MM-DD` headings; only today's
+heading counts, top task first.
+
+**Two minutes before a meeting** the lens lights up with it, whatever was showing. If the app
+doesn't confirm that within 10 seconds, the owner gets a text (`"remind": false` turns that off).
 
 **Sleep**: each screen stays lit for a time the agent picks, then the lens goes blank.
 Looking up brings back the last screen for 5 minutes, or until it's finished if the agent

@@ -14,13 +14,17 @@ canvas.width = W;
 canvas.height = H;
 const c = canvas.getContext("2d", { willReadFrequently: true });
 
-function text(s, x, y, size, tone, { align = "left", max = 0 } = {}) {
+function text(s, x, y, size, tone, { align = "left", max = 0, min = 16 } = {}) {
   c.fillStyle = TONE[tone];
   c.textAlign = align;
   const font = (px) => (c.font = `${px >= 40 ? 400 : 500} ${px}px "Avenir Next", system-ui, sans-serif`);
   font(size);
-  if (max) while (size > 16 && c.measureText(s).width > max) font(--size);
-  while (max && s.length > 4 && c.measureText(s).width > max) s = clip(s, s.length - 1);
+  if (max) while (size > min && c.measureText(s).width > max) font(--size);
+  if (max && c.measureText(s).width > max) {
+    let n = s.length;
+    while (n > 4 && c.measureText(clip(s, n)).width > max) n--;
+    s = clip(s, n);
+  }
   c.fillText(s, x, y);
   return c.measureText(s).width;
 }
@@ -49,22 +53,49 @@ function drawDay(day, y) {
   if (day.now !== null) line([[LEFT + day.now, y - 11], [LEFT + day.now, y + 11]], 2, 2.5);
 }
 
+function checkbox(x, y, tone) {
+  c.strokeStyle = TONE[tone];
+  c.lineWidth = 2;
+  c.beginPath();
+  c.roundRect(x, y - 14, 14, 14, 3);
+  c.stroke();
+}
+
+function drawBar({ fuse, fuseEnd, blocks, caption }, y) {
+  line([[LEFT, y], [RIGHT, y]], 0, 1.5);
+  if (fuse !== null) {
+    const x = LEFT + Math.min(fuse, fuseEnd - 2);
+    block(x, y - 3, LEFT + fuseEnd - x, 6, 2);
+    line([[x, y - 11], [x, y + 11]], 2, 2.5);
+  }
+  for (const b of blocks) {
+    block(LEFT + b.x, y - 6, b.w, 12, b.tone);
+    if (b.label) text(b.label, LEFT + b.x, y + 28, 17, b.tone);
+  }
+  if (caption) text(caption, LEFT, y + 28, 17, 1);
+}
+
 function drawHome(home, now) {
   const v = homeView(home, now);
-  let x = RIGHT;
-  if (v.time) x -= text(v.time, RIGHT, 26, 20, 1, { align: "right" }) + 24;
-  if (v.tasks) {
-    x -= text(String(v.tasks), x, 26, 20, 1, { align: "right" }) + 24;
-    c.strokeStyle = TONE[1];
-    c.lineWidth = 2;
-    c.beginPath();
-    c.roundRect(x, 11, 16, 16, 3.5);
-    c.stroke();
-    line([[x + 4.5, 19.3], [x + 7.2, 22], [x + 12, 16]], 1, 2);
-  }
-  text(v.hero, LEFT - 2, 108, 78, 2, { max: 540 });
-  text(v.label, LEFT, 144, 25, 1, { max: 540 });
-  drawDay(v.line, 192);
+  const crowded = v.tasks.shown.length > 0;
+  if (v.time) text(v.time, RIGHT, 26, 20, 1, { align: "right" });
+  text(v.hero, LEFT - 2, 98, 78, 2, { max: crowded ? 290 : 540 });
+  text(v.label, LEFT, 132, 25, v.urgent ? 2 : 1, { max: crowded ? 290 : 540 });
+  v.tasks.shown.forEach((t, i) => {
+    checkbox(326, 68 + i * 31, i ? 0 : 1);
+    text(t, 350, 68 + i * 31, 20, i ? 1 : 2, { max: RIGHT - 350, min: 20 });
+  });
+  if (v.tasks.more) text(`${v.tasks.more} more`, 350, 130, 17, 1);
+  if (v.bar) drawBar(v.bar, 178);
+}
+
+/** Two minutes out: nothing else on screen, and the bar blinks at first. */
+function drawAlert({ title, start }, now, blink) {
+  const s = Math.max(0, Math.ceil((start - now) / 1000));
+  text(s > 60 ? "2 min" : s ? "1 min" : "Now", LEFT - 2, 88, 78, 2);
+  text(title, LEFT, 144, 40, 2, { max: 540 });
+  line([[LEFT, 190], [RIGHT, 190]], 0, 1.5);
+  if (!blink) block(LEFT, 184, (RIGHT - LEFT) * Math.max(0.02, Math.min(1, (start - now) / 120_000)), 12, 2);
 }
 
 function drawStat(s) {
@@ -133,10 +164,11 @@ function drawAgenda(s, now) {
 const DRAW = { stat: drawStat, timer: drawTimer, chart: drawChart, agenda: drawAgenda };
 
 /** @returns four { key, png } tiles; the key says whether a tile changed */
-export async function tiles({ showing, screen, home, picture }, now) {
+export async function tiles({ showing, screen, home, picture, alert, blink }, now) {
   c.fillStyle = "#000";
   c.fillRect(0, 0, W, H);
-  if (showing === "home") drawHome(home, now);
+  if (alert) drawAlert(alert, now, blink);
+  else if (showing === "home") drawHome(home, now);
   else if (screen.kind === "html") picture && c.drawImage(picture, 0, 0, W, H);
   else DRAW[screen.kind](screen, now);
   const out = [];

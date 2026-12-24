@@ -122,16 +122,95 @@ export function dayLine(events, now, width, date = now) {
   return { blocks, now: h >= from && h <= to ? x(h) : null };
 }
 
-export function homeView(home, now) {
+export const HEADS_UP_MS = 2 * 60_000;
+const BUSY_TASKS_MS = 10 * 60_000; // closer than this to a meeting, it's too late to start something
+const LONG_MS = 3 * 60 * 60_000; // tasks still show during all-afternoon blocks
+const FUSE = { width: 180, ms: 60 * 60_000 };
+const AHEAD_PER_HOUR = 60;
+
+const midnight = (ms, days = 0) => {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days).getTime();
+};
+
+function dayName(ms, now) {
+  if (ms < midnight(now, 2)) return "Tomorrow";
+  return new Date(ms).toLocaleDateString("en-US", { weekday: "long" });
+}
+
+/**
+ * The home bar. Left of `FUSE.width` a fuse burns down to what's next; right of
+ * it are the meetings after that, spaced by time.
+ */
+function homeBar({ from, events, left = null, caption = "", bright = false }, width) {
+  let free = -Infinity;
+  const blocks = [];
+  for (const [i, e] of events.entries()) {
+    const x = FUSE.width + ((Math.max(e.start, from) - from) / 3_600_000) * AHEAD_PER_HOUR;
+    const w = Math.min(width - x, ((e.end - Math.max(e.start, from)) / 3_600_000) * AHEAD_PER_HOUR - 3);
+    if (w <= 0 || x > width - 10) continue;
+    const label = clock(e.start);
+    const fits = x > free && x + label.length * 8.6 <= width + 8;
+    if (fits) free = x + label.length * 8.6 + 8;
+    blocks.push({ x, w: Math.max(4, w), tone: bright && i === 0 ? 2 : 1, label: fits ? label : "" });
+  }
+  return { fuse: left === null ? null : FUSE.width * (1 - left), fuseEnd: FUSE.width - 4, blocks, caption };
+}
+
+/** Everything on the home screen, from the Mac's data and the time. */
+export function homeView(home, now, width = 544) {
   const events = home?.events ?? [];
-  const current = events.filter((e) => e.start <= now && now < e.end).at(-1);
-  const next = events.find((e) => e.start > now);
+  const today = events.filter((e) => e.end > now && e.start < midnight(now, 1));
+  const current = today.filter((e) => e.start <= now).at(-1);
+  const ahead = today.filter((e) => e.start > now);
+  const next = ahead[0];
   const time = clock(now);
-  const base = { tasks: home?.tasks || 0, line: dayLine(events, now, 544), time };
-  if (current) return { ...base, hero: span(current.end - now), label: `left in ${current.title}` };
-  if (next) return { ...base, hero: span(next.start - now), label: next.title };
-  const label = home?.error ? "Calendar unavailable" : !home ? "" : events.length ? "Nothing else today" : "Nothing on today";
-  return { ...base, time: "", hero: time, label };
+  const all = home?.day === dateKey(now) ? home.tasks : [];
+  const tasks = { shown: all.length > 3 ? all.slice(0, 2) : all, more: all.length > 3 ? all.length - 2 : 0 };
+  const none = { shown: [], more: 0 };
+
+  if (current) {
+    const long = current.end - current.start >= LONG_MS;
+    const left = (current.end - now) / (current.end - current.start);
+    return {
+      hero: span(current.end - now), label: `left in ${current.title}`, urgent: false, time,
+      tasks: long ? tasks : none, bar: homeBar({ from: current.end, events: ahead, left }, width),
+    };
+  }
+  if (next) {
+    const gap = next.start - now;
+    const urgent = gap <= BUSY_TASKS_MS;
+    const left = Math.min(1, gap / FUSE.ms);
+    return {
+      hero: span(gap), label: next.title, urgent, time,
+      tasks: urgent ? none : tasks, bar: homeBar({ from: next.start, events: ahead, left, bright: true }, width),
+    };
+  }
+  const later = events.find((e) => e.start >= midnight(now, 1));
+  if (later) {
+    const that = events.filter((e) => e.start >= later.start && e.start < midnight(later.start, 1));
+    const caption = dayName(later.start, now);
+    return {
+      hero: time, label: `${later.title} at ${clock(later.start)}`, urgent: false, time: "", tasks,
+      bar: homeBar({ from: later.start, events: that, caption }, width),
+    };
+  }
+  const label = !home ? "" : home.error ? "Calendar unavailable" : "Nothing coming up";
+  return { hero: time, label, urgent: false, time: "", tasks, bar: null };
+}
+
+export function dateKey(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** Meetings starting within two minutes, together if they start at once. */
+export function headsUp(home, now) {
+  const soon = (home?.events ?? []).filter((e) => e.start > now && e.start - now <= HEADS_UP_MS);
+  if (!soon.length) return null;
+  const { start } = soon[0];
+  const titles = soon.filter((e) => e.start === start).map((e) => e.title);
+  return { start, title: titles.join(" + "), key: `${start}|${titles.join("|")}` };
 }
 
 export function countdown(endsAt, now) {

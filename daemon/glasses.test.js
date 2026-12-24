@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createGlasses, localCommand, doingLabel, pcmToWav } from "./glasses.js";
 import { normalizeScreen, screenToText } from "./screens.js";
-import { countTasks, tidyEvents } from "./home.js";
+import { readTasks, tidyEvents, createHome } from "./home.js";
 import { createEars } from "../glasses/ears.js";
 import { createLook } from "../glasses/look.js";
-import { recall, textPage, pageCount, agendaPage, strip, homeView, dayLine, span, countdown } from "../glasses/view.js";
+import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown } from "../glasses/view.js";
 
 const open = [];
 after(() => open.forEach((s) => { s.closeAllConnections(); s.close(); }));
@@ -207,15 +207,61 @@ const day = new Date(2026, 11, 23).getTime();
 const at = (h) => day + h * 60 * MIN;
 const ev = (h, len, title = "Mtg") => ({ title, start: at(h), end: at(h + len) });
 
-test("home counts down to the next meeting, then through it, then shows the time", () => {
-  const home = { events: [ev(10, 1, "Design"), ev(15, 0.5, "Board")], tasks: 3 };
-  const pick = ({ hero, label, time }) => [hero, label, time];
-  assert.deepEqual(pick(homeView(home, at(9.6))), ["24 min", "Design", "9:36"]);
-  assert.deepEqual(pick(homeView(home, at(10.7))), ["18 min", "left in Design", "10:42"]);
-  assert.deepEqual(pick(homeView(home, at(11.5))), ["3h 30m", "Board", "11:30"]);
-  assert.deepEqual(pick(homeView(home, at(17))), ["5:00", "Nothing else today", ""]);
-  assert.equal(homeView({ events: [], error: true }, at(9)).label, "Calendar unavailable");
+test("home: fuse to the next meeting, through it, then the next day", () => {
+  const events = [ev(10, 1, "Design"), ev(11.5, 0.5, "Sam"), ev(15, 0.5, "Board"), ev(24 + 9.25, 0.75, "Gym")];
+  const home = { day: "2026-12-23", events, tasks: ["a", "b", "c"] };
+  const pick = (h) => { const v = homeView(home, at(h)); return [v.hero, v.label, v.time, v.tasks.shown.length, v.bar.fuse]; };
+  assert.deepEqual(pick(9.5), ["30 min", "Design", "9:30", 3, 90]);
+  assert.deepEqual(pick(8), ["2h", "Design", "8:00", 3, 0]);
+  assert.deepEqual(pick(9 + 56 / 60).slice(0, 4), ["4 min", "Design", "9:56", 0]);
+  assert.deepEqual(pick(10.75), ["15 min", "left in Design", "10:45", 0, 135]);
+  assert.deepEqual(pick(20), ["8:00", "Gym at 9:15", "", 3, null]);
+  assert.equal(homeView(home, at(20)).bar.caption, "Tomorrow");
+  assert.deepEqual(homeView(home, at(10.75)).bar.blocks.map((b) => [b.x, b.label]), [[210, "11:30"], [420, "3:00"]]);
+  const many = homeView({ ...home, tasks: ["a", "b", "c", "d", "e"] }, at(9)).tasks;
+  assert.deepEqual([many.shown.length, many.more], [2, 3]);
+});
+
+test("home: yesterday's tasks never show, and it copes with nothing", () => {
+  assert.deepEqual(homeView({ day: "2026-12-22", events: [], tasks: ["old"] }, at(9)).tasks.shown, []);
+  assert.equal(homeView({ day: "2026-12-23", events: [], tasks: [] }, at(9)).label, "Nothing coming up");
+  assert.equal(homeView({ events: [], tasks: [], error: true }, at(9)).label, "Calendar unavailable");
   assert.equal(homeView(null, at(9)).hero, "9:00");
+  const friday = homeView({ day: "2026-12-23", events: [ev(72 + 9, 1, "Sync")], tasks: [] }, at(18));
+  assert.equal(friday.bar.caption, "Saturday");
+});
+
+test("home bar stays on the lens on packed and overlapping days", () => {
+  const events = [ev(9, 2, "A"), ev(9.5, 0.5, "B"), ev(10.5, 1.5, "C"), ...Array.from({ length: 12 }, (_, i) => ev(12 + i * 0.5, 0.5))];
+  for (let h = 8; h < 24; h += 0.05) {
+    const { bar } = homeView({ day: "2026-12-23", events, tasks: [] }, at(h));
+    for (const b of bar?.blocks ?? []) assert.ok(b.x >= 180 && b.w > 0 && b.x + b.w <= 545, `${h}: ${b.x}+${b.w}`);
+  }
+});
+
+test("heads up: from two minutes before, together when two start at once", () => {
+  const home = { events: [ev(10, 1, "Design"), ev(10, 0.5, "Sam"), ev(11, 1, "Later")] };
+  assert.equal(headsUp(home, at(10) - 121_000), null);
+  assert.equal(headsUp(home, at(10) - 120_000).title, "Design + Sam");
+  assert.equal(headsUp(home, at(10)), null);
+});
+
+test("a warning the app doesn't confirm in time is texted, once", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: at(9.9) });
+  for (const confirms of [false, true]) {
+    const sent = [];
+    const h = createHome({ connected: () => true, onChange() {}, remind: (e) => sent.push([e.title, e.start - Date.now()]), log() {}, events: async () => [ev(10.5, 1, "Design")] });
+    await h.refresh();
+    for (let i = 0; i < 700; i++) {
+      t.mock.timers.tick(5000);
+      const soon = headsUp(h.get(), Date.now());
+      if (confirms && soon) h.warned(soon.key);
+      await null;
+    }
+    h.stop();
+    assert.deepEqual(sent, confirms ? [] : [["Design", 110_000]]);
+    t.mock.timers.setTime(at(9.9));
+  }
 });
 
 test("day line drops crowded times, never blocks, and grows for early or late meetings", () => {
@@ -247,10 +293,13 @@ test("times read naturally", () => {
   assert.deepEqual([countdown(65_000, 0), countdown(3_605_000, 0), countdown(0, 9)], ["1:05", "1:00:05", "0:00"]);
 });
 
-test("tasks left are today's open top-level checkboxes", () => {
-  const md = "### 2026-12-22\n- [ ] old\n### 2026-12-23\n- [ ] a\n  - [ ] sub\n- [x] b\n- [ ] c\n### 2026-12-24\n- [ ] d\n";
-  assert.equal(countTasks(md, "2026-12-23"), 2);
-  assert.equal(countTasks("", "2026-12-23"), 0);
+test("tasks: only today's heading, in any reasonable form", () => {
+  const md = [
+    "### 2026-12-22", "- [ ] old", "### 2026-12-23", "- [ ] Send [[people/sam|Sam]] the **contract**", "  - [ ] a subtask", "- [x] done",
+    "- plain bullet", "just a line", "", "1. numbered", "- [ ] Prep board — prep: https://x.y/z", "---", "### 2026-12-24", "- [ ] tomorrow", "### 2026-12-23", "- [ ] added later",
+  ].join("\n");
+  assert.deepEqual(readTasks(md, "2026-12-23"), ["Send Sam the contract", "plain bullet", "just a line", "numbered", "Prep board", "added later"]);
+  assert.deepEqual(readTasks("", "2026-12-23"), []);
 });
 
 test("calendar: no all-day or declined events, and duplicates merge", () => {

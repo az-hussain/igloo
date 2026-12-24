@@ -160,7 +160,9 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   const home = createHome({
     igloo, tasksDir: config.tasksDir, log, events,
-    active: () => waiters.size > 0 || Date.now() - lastPollAt < APP_ACTIVE_MS,
+    connected: () => waiters.size > 0 || Date.now() - lastPollAt < 3000,
+    // Texts reach the lens by themselves, so this shows even with the app closed or the phone locked
+    remind: ({ title }) => config.remind !== false && textOwner(`${title} starts in 2 minutes.`),
     onChange: () => bump({}),
   });
 
@@ -194,6 +196,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   function onTheLens(showing) {
     const v = homeView(home.get(), Date.now());
+    const tasks = home.get()?.tasks ?? [];
     const earlier = state.screen && screenToText(state.screen);
     if (state.screen && showing !== "home") {
       const pages = pageCount(state.screen);
@@ -201,7 +204,8 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       return `On the main screen right now${page}, a ${state.screen.kind} screen:\n${earlier}`;
     }
     return [
-      `The home screen is up (next meeting, tasks left, today's timeline). It currently reads: ${v.hero}, ${v.label}.`,
+      `The home screen is up. It currently reads: ${v.hero}, ${v.label}.`,
+      tasks.length && `Today's open tasks, in order (home shows the first few):\n${tasks.map((t, i) => `${i + 1}. ${t}`).join("\n")}`,
       earlier && `Your last screen, no longer showing:\n${earlier}`,
     ].filter(Boolean).join("\n");
   }
@@ -227,11 +231,12 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         "- Set `ongoing` only if they'll look at it again while doing something (shopping, cooking, packing). It then comes back on every look up until it's finished. Leave it off for answers, charts and agendas. When they say they're done with it, call mcp__glasses__home.",
         "- They only talk; they can't tap or scroll. Number things they might pick from.",
         "- Lists, long text and agendas page by themselves when they say \"more\". If \"more\" reaches you, the screen had no more pages: show the next part, or more detail, whichever fits.",
+        config.tasksDir && `- Their tasks are lines under a "### YYYY-MM-DD" heading in ${config.tasksDir}/YYYY-MM.md, top first. Home shows only today's heading. Today's tasks go there as "- [ ] Task"; finished ones become "- [x]"; ones for a later day become an all-day event on their personal calendar.`,
         "- Before you buy anything, message anyone else or delete something, say exactly what you're about to do in the reply line and wait for a clear yes. No answer means no.",
         "- Reply line: plain text, no markdown. Aim for under 100 characters; longer replies take over the main screen.",
         "- Speech is transcribed, so allow for misheard words. \"The second one\" refers to the numbering above.",
         "- Be quick: only read the files you need.",
-      ].join("\n");
+      ].filter((l) => l !== undefined).join("\n");
       const reply = (await runTurn(prompt, (tool) => bump({ doing: doingLabel(tool) }))).trim();
       const changed = state.screen !== before && state.screen;
       turns.push({ at: Date.now(), text, reply });
@@ -400,6 +405,9 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
         return res.end(png);
       }
+      case "POST /glasses/warned":
+        home.warned(String(JSON.parse(await readBody(req, 4096)).key));
+        return json(res, 200, { ok: true });
       case "POST /glasses/look": {
         const seen = JSON.parse(await readBody(req, 1024));
         log(`GLASSES LOOK: ${JSON.stringify({ swing: Number(seen.swing), rest: (seen.rest || []).map(Number), at: (seen.at || []).map(Number) })}`);
