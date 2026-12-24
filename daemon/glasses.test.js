@@ -260,7 +260,7 @@ test("calendar: no all-day or declined events, and duplicates merge", () => {
 
 test("look: a held lift counts once, a jolt or slow drift doesn't", () => {
   const look = createLook();
-  const g = (deg, t) => Boolean(look(0, Math.sin((deg * Math.PI) / 180), Math.cos((deg * Math.PI) / 180), t));
+  const g = (deg, t) => Boolean(look(Math.sin((deg * Math.PI) / 180), 0, Math.cos((deg * Math.PI) / 180), t));
   let t = 0;
   const feedLook = (degs) => degs.map((d) => g(d, (t += 300)));
   assert.ok(feedLook([0, 0, 1, 25, 0, 0]).every((v) => !v));
@@ -268,6 +268,22 @@ test("look: a held lift counts once, a jolt or slow drift doesn't", () => {
   assert.equal(feedLook([0, 0, 24, 24]).filter(Boolean).length, 1);
   feedLook([0]);
   assert.ok(feedLook(Array.from({ length: 200 }, (_, i) => i / 5)).every((v) => !v));
+});
+
+test("look: readings from real wear wake on up, not on down or back to level", () => {
+  const look = createLook();
+  let t = 0;
+  const hold = (v, n) => Array.from({ length: n }, () => Boolean(look(...v, (t += 300)))).filter(Boolean).length;
+  const desk = [-0.415, -0.103, 0.889];
+  const phone = [-0.757, 0.02, 0.6];
+  hold(desk, 20);
+  assert.equal(hold(phone, 40), 0);
+  assert.equal(hold([0, -0.1, 0.99], 10), 0); // head back to level
+  hold(desk, 20);
+  assert.equal(hold([0.475, -0.184, 0.855], 5), 1);
+  hold(desk, 5);
+  hold(phone, 5);
+  assert.equal(hold([0.475, -0.184, 0.855], 5), 1); // straight from phone to looking up
 });
 
 test("the strip's mark appears only when there's something to say", () => {

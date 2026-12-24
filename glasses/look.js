@@ -1,11 +1,15 @@
 /**
- * Notices a head lift from raw motion samples. The units and axes are
- * undocumented, so this compares each sample with the wearer's own resting
- * position: a swing of about 15 degrees that holds for two samples counts.
+ * Notices a head lift from raw motion samples.
+ *
+ * The axes are undocumented. From real wear, samples are gravity in g: x grows
+ * as the head tips up (about -0.4 at a desk, +0.5 looking up, -0.75 looking
+ * down at a phone). A lift has to rise from the resting tilt and end above
+ * level, so coming back up from a phone doesn't count.
  */
 
-const SWING = 0.26;
-const BACK = 0.15;
+const RISE = 15; // degrees above the resting tilt
+const ABOVE_LEVEL = 10;
+const BACK = 8;
 const NEW_REST_MS = 20_000; // held this long, it's a new posture, not a glance
 
 export function createLook() {
@@ -13,23 +17,23 @@ export function createLook() {
   let hits = 0;
   let upSince = 0;
   return (x, y, z, now = Date.now()) => {
-    const v = [x, y, z];
-    if (!v.every(Number.isFinite)) return false;
-    if (!rest) return (rest = v), false;
-    const size = Math.hypot(...rest) || 1;
-    const swing = Math.hypot(x - rest[0], y - rest[1], z - rest[2]) / size;
+    const tilt = (Math.atan2(x, Math.hypot(y, z)) * 180) / Math.PI;
+    if (!Number.isFinite(tilt)) return false;
+    rest ??= tilt;
+    const rise = tilt - rest;
     if (upSince) {
-      if (now - upSince > NEW_REST_MS) rest = v;
-      if (swing < BACK || now - upSince > NEW_REST_MS) upSince = hits = 0;
+      const settled = now - upSince > NEW_REST_MS;
+      if (settled) rest = tilt;
+      if (settled || rise < BACK) upSince = hits = 0;
       return false;
     }
-    if (swing <= SWING) {
+    if (rise < RISE || tilt < ABOVE_LEVEL) {
       hits = 0;
-      rest = rest.map((r, i) => r + (v[i] - r) * 0.1); // follow slow changes in posture
+      rest += rise * 0.1; // follow changes in posture, up or down
       return false;
     }
     if (++hits < 2) return false;
     upSince = now;
-    return { swing: +swing.toFixed(2), rest: rest.map((n) => +n.toFixed(3)), at: v.map((n) => +n.toFixed(3)) };
+    return { swing: Math.round(rise), rest: [Math.round(rest)], at: [x, y, z].map((n) => +n.toFixed(3)) };
   };
 }
