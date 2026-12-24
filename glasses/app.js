@@ -144,10 +144,10 @@ function startConversation() {
   return listen();
 }
 
-function endConversation(note = "") {
+function endConversation(problem = "") {
   talking = false;
   waitingFor = 0;
-  view.note = note;
+  if (problem) view.note = problem; // otherwise the last reply stays up, as it does on the Mac
   const off = ears ? micOff() : null;
   draw();
   return off;
