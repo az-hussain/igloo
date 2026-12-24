@@ -19,6 +19,7 @@ import { dirname, basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import crypto from "node:crypto";
 import { Cron } from "croner";
+import { createGlasses, loadGlassesConfig } from "./glasses.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CODE_DIR = process.env.CODE_DIR || resolve(__dirname, "..");
@@ -38,6 +39,7 @@ const RPC_TIMEOUT_MS = 10000; // Timeout for RPC requests
 const MESSAGE_TIMEOUT_MINUTES = Number(process.env.IGLOO_MESSAGE_TIMEOUT_MINUTES) || 15; // 1:1/group dispatch safety timeout
 const MAX_CONCURRENT = Number(process.env.IGLOO_MAX_CONCURRENT) || 2; // concurrent claude turns across different sessions
 const DISPATCH_STATE_FILE = resolve(IGLOO_HOME, ".claude/dispatch-state.json");
+const GLASSES = loadGlassesConfig(IGLOO_HOME); // null unless set up with `igloo glasses`
 const CHAT_DB = resolve(process.env.HOME, "Library/Messages/chat.db");
 
 // ── Env for spawning Claude ──────────────────────────────────────────────────
@@ -207,6 +209,7 @@ function saveDispatchState() {
   const pending = [];
   for (const [laneKey, ln] of lanes) {
     for (const item of ln.queue) {
+      if (item.kind === "glasses") continue; // someone is waiting on it live; stale after a restart
       if (item.kind === "message") {
         pending.push({
           laneKey,
@@ -265,18 +268,29 @@ function enqueueSchedule(schedule) {
   pump();
 }
 
+function enqueueGlasses(prompt) {
+  return new Promise((ok, fail) => {
+    laneFor(`${GLASSES.owner}-glasses`).queue.push({ kind: "glasses", prompt, ok, fail });
+    pump();
+  });
+}
+
 function pump() {
   for (const [laneKey, ln] of lanes) {
-    if (activeCount >= MAX_CONCURRENT) return;
     if (ln.running || ln.queue.length === 0) continue;
+    // Glasses turns have a person waiting, so they never queue behind the cap
+    const capped = ln.queue[0].kind !== "glasses";
+    if (capped && activeCount >= MAX_CONCURRENT) continue;
     const item = ln.queue.shift();
     ln.running = true;
-    activeCount++;
+    if (capped) activeCount++;
     saveDispatchState();
     (async () => {
       try {
         if (item.kind === "message") {
           await dispatch(item.meta, item.messages);
+        } else if (item.kind === "glasses") {
+          await dispatchGlasses(laneKey, item.prompt).then(item.ok, item.fail);
         } else {
           await dispatchSchedule(item.schedule);
         }
@@ -284,11 +298,96 @@ function pump() {
         log(`ERROR [lane=${laneKey}]: ${e.message}`);
       }
       ln.running = false;
-      activeCount--;
+      if (capped) activeCount--;
       pump();
     })();
   }
 }
+
+// ── Glasses ─────────────────────────────────────────────────────────────────
+
+/** Flags that give a turn the `show` tool, so the owner's texts and routines can put up a screen too. */
+function glassesArgs() {
+  if (!GLASSES) return [];
+  const mcp = {
+    mcpServers: {
+      glasses: {
+        command: process.execPath,
+        args: [resolve(CODE_DIR, "mcp/glasses-server.js")],
+        env: { IGLOO_HOME },
+      },
+    },
+  };
+  // `=` form: both flags are variadic and would otherwise swallow the prompt
+  return [`--mcp-config=${JSON.stringify(mcp)}`, "--allowedTools=mcp__glasses__show"];
+}
+
+function dispatchGlasses(sessionKey, prompt) {
+  return new Promise((ok, fail) => {
+    const { id: sid, isNew } = getOrCreateSession(sessionKey);
+    const args = ["--print", "--model", GLASSES.model || MODEL, ...glassesArgs()];
+    args.push(isNew ? "--session-id" : "--resume", sid);
+    args.push(isNew ? buildContext() + prompt : prompt);
+    log(`GLASSES SPAWN: ${sid} [session=${sessionKey}]`);
+
+    const claude = spawn("claude", args, {
+      cwd: IGLOO_HOME,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: cleanEnv(),
+    });
+    let stdout = "";
+    let stderr = "";
+    claude.stdout.on("data", (d) => (stdout += d));
+    claude.stderr.on("data", (d) => (stderr += d));
+    const killTimer = setTimeout(() => claude.kill("SIGTERM"), MESSAGE_TIMEOUT_MINUTES * 60 * 1000);
+    const failed = (err) => {
+      clearTimeout(killTimer);
+      // The session may never have been created; don't try to resume it next time
+      if (isNew) try { unlinkSync(sessionFile(sessionKey)); } catch {}
+      fail(err);
+    };
+    claude.on("error", failed);
+    claude.on("close", (code) => {
+      clearTimeout(killTimer);
+      if (code === 0) ok(stdout);
+      else failed(new Error(`claude exit ${code}: ${(stderr || stdout).slice(0, 200)}`));
+    });
+  });
+}
+
+/** Last few 1:1 iMessages with the glasses owner, oldest first. */
+async function recentTexts() {
+  if (!GLASSES.replyTo || !/^[A-Za-z0-9@.+_-]+$/.test(GLASSES.replyTo)) return "";
+  const rows = await sqlite(`
+    SELECT m.is_from_me, replace(COALESCE(m.text, ''), char(10), ' '), hex(m.attributedBody)
+    FROM message m
+    JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+    JOIN chat c ON c.ROWID = cmj.chat_id
+    WHERE c.chat_identifier = '${GLASSES.replyTo}' AND c.style = 45
+    ORDER BY m.ROWID DESC LIMIT 8;`);
+  return rows
+    .split("\n")
+    .filter(Boolean)
+    .reverse()
+    .map((line) => {
+      const [mine, text, hex] = line.split("\x1f");
+      const body = text.trim() || decodeAttributedHex(hex) || "";
+      return body && `${mine === "1" ? "You" : "Them"}: ${body.replace(/\s+/g, " ").slice(0, 300)}`;
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+function textOwner(text) {
+  if (!GLASSES.replyTo) return log("GLASSES: late answer dropped (no replyTo configured)");
+  const child = spawn("imsg", ["send", "--to", GLASSES.replyTo, "--text", text], { stdio: "ignore" });
+  child.on("error", (e) => log(`GLASSES TEXT ERROR: ${e.message}`));
+  child.on("close", (code) => code && log(`GLASSES TEXT ERROR: imsg exit ${code}`));
+}
+
+const glasses =
+  GLASSES &&
+  createGlasses({ config: GLASSES, codeDir: CODE_DIR, runTurn: enqueueGlasses, textOwner, recentTexts, log });
 
 // ── Dispatch to Claude ──────────────────────────────────────────────────────
 
@@ -301,6 +400,9 @@ function dispatch(meta, messages) {
       return;
     }
 
+    const sessionKey = sessionKeyFor({ sender, isGroup, chatId });
+    const fromGlasses = GLASSES && sessionKey === GLASSES.owner ? glasses.recentTurns() : "";
+
     const prompt = [
       isGroup
         ? `Incoming iMessage in GROUP chat (chat_id=${chatId}), sent by ${sender}:`
@@ -311,6 +413,7 @@ function dispatch(meta, messages) {
       isGroup
         ? `This is a GROUP chat — do NOT use the imsg MCP send_message tool (it only supports 1:1 numbers/emails). Reply with: imsg send --chat-id ${chatId} --text "..." via Bash. Use the imsg MCP get_history tool with chat_id=${chatId} to pull recent context before replying if useful. This was queued because the text contains "atlas" — that only means the WORD appeared, not that the message is necessarily directed at you (people talk about you in the third person, or the word could appear incidentally). Check the actual content and conversational context before replying; if it's not really addressed to you, it's fine to stay silent.`
         : "",
+      fromGlasses && `Recent exchanges through their glasses, for context only (already handled):\n${fromGlasses}`,
       "Read your memory files for context. Send your reply via the imsg MCP tool.",
     ].filter(Boolean).join("\n");
 
@@ -318,8 +421,8 @@ function dispatch(meta, messages) {
     log(`DISPATCH: ${logLabel} (${messages.length} msg) — ${text.slice(0, 80)}`);
 
     const args = ["--print", "--chrome", "--model", MODEL];
+    if (sessionKey === GLASSES?.owner) args.push(...glassesArgs());
 
-    const sessionKey = sessionKeyFor({ sender, isGroup, chatId });
     const { id: sid, isNew } = getOrCreateSession(sessionKey);
     let fullPrompt = prompt;
     if (isNew) {
@@ -388,6 +491,7 @@ function dispatchSchedule(schedule) {
 
     const args = ["--print", "--chrome", "--model", MODEL];
     const owner = schedule.owner || "azhar";
+    if (owner === GLASSES?.owner) args.push(...glassesArgs());
     const { id: sid, isNew } = getOrCreateSession(owner);
     if (isNew) {
       args.push("--session-id", sid);
@@ -889,6 +993,8 @@ async function run() {
   // Always start scheduler
   setupCrons();
   watchSchedules();
+
+  glasses?.listen();
 
   // Requeue anything that was pending when the previous daemon stopped
   restorePending(pending);

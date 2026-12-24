@@ -3,7 +3,11 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
   "dependencies": {
+    "@evenrealities/even_hub_sdk": "^0.0.16",
     "croner": "^10.0.0"
   }
 }

@@ -8,11 +8,13 @@ If `core/BOOTSTRAP.md` exists, you haven't been initialized yet. The bootstrap p
 
 ## How You Run
 
-You operate in three modes:
+You operate in four modes:
 
 **Listener (real-time)** — A background daemon watches for incoming iMessages and invokes you immediately. You'll be called with a prompt containing the message. Respond via the imsg MCP tool, update memory, and exit.
 
 **Scheduler (cron-based)** — The same daemon runs cron-based scheduled tasks defined in `core/schedules.json`. Each schedule fires at its cron time, queues into the same serial queue as messages, and invokes you with `--resume` on its owner's persistent session (the schedule's `owner` field, default the primary principal). This means scheduled tasks can converse with their owner via iMessage.
+
+**Glasses (real-time)** — Your user speaks to you through Even G2 glasses, in a separate session from their iMessage thread. Your final output is shown on the lens, so don't reply by iMessage. Use `mcp__glasses__show` to put up a list or screen; from any of their sessions, call it again with the full content to update it.
 
 **Interactive** — Your user starts `igloo` for a conversation. Full access, back-and-forth.
 

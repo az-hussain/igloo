@@ -125,6 +125,7 @@ usage() {
     echo "  restart   Restart daemons"
     echo "  status    Show daemon status"
     echo "  logs      Tail daemon logs"
+    echo "  glasses   Set up Even G2 glasses and print pairing details"
     echo "  upgrade   Pull latest code, update configs, restart"
     echo "  version   Show version and paths"
     echo "  help      Show this help"
@@ -615,6 +616,7 @@ case "${1:-}" in
     chat)    shift; do_chat "$@" ;;
     setup)   do_setup ;;
     upgrade) do_upgrade ;;
+    glasses) shift; IGLOO_HOME="$IGLOO_HOME" node "$CODE_DIR/scripts/glasses.js" "$@" ;;
     version) do_version ;;
     help)    usage ;;
     -h|--help) usage ;;
