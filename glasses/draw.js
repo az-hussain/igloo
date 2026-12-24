@@ -53,6 +53,18 @@ function drawDay(day, y) {
   if (day.now !== null) line([[LEFT + day.now, y - 11], [LEFT + day.now, y + 11]], 2, 2.5);
 }
 
+/** Break into at most `max` lines; the last one holds the rest, for text() to clip. */
+function wrap(s, width, size, max) {
+  c.font = `500 ${size}px "Avenir Next", system-ui, sans-serif`;
+  const lines = [""];
+  for (const word of s.split(" ")) {
+    const longer = lines.at(-1) ? `${lines.at(-1)} ${word}` : word;
+    if (lines.at(-1) && lines.length < max && c.measureText(longer).width > width) lines.push(word);
+    else lines[lines.length - 1] = longer;
+  }
+  return lines;
+}
+
 function checkbox(x, y, tone) {
   c.strokeStyle = TONE[tone];
   c.lineWidth = 2;
@@ -81,9 +93,13 @@ function drawHome(home, now) {
   if (v.time) text(v.time, RIGHT, 26, 20, 1, { align: "right" });
   text(v.hero, LEFT - 2, 98, 78, 2, { max: crowded ? 290 : 540 });
   text(v.label, LEFT, 132, 25, v.urgent ? 2 : 1, { max: crowded ? 290 : 540 });
+  let row = 0;
+  let spare = 3 - v.tasks.shown.length - (v.tasks.more ? 1 : 0);
   v.tasks.shown.forEach((t, i) => {
-    checkbox(326, 68 + i * 31, i ? 0 : 1);
-    text(t, 350, 68 + i * 31, 20, i ? 1 : 2, { max: RIGHT - 350, min: 20 });
+    const lines = wrap(t, RIGHT - 350, 20, 1 + spare);
+    spare -= lines.length - 1;
+    checkbox(326, 68 + row * 31, i ? 0 : 1);
+    for (const l of lines) text(l, 350, 68 + row++ * 31, 20, i ? 1 : 2, { max: RIGHT - 350, min: 20 });
   });
   if (v.tasks.more) text(`${v.tasks.more} more`, 350, 130, 17, 1);
   if (v.bar) drawBar(v.bar, 178);
