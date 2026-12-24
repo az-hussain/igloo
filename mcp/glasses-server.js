@@ -21,7 +21,7 @@ const server = new McpServer({ name: "glasses", version: "1.0.0" });
 
 server.tool(
   "show",
-  "Show a screen on the user's glasses, replacing whatever is there. To update a screen, call it again with the full new content. The user can tap an item: items with `done` get toggled, others are opened.",
+  "Set the main screen on the user's glasses, replacing whatever is there. For things to look at and work with (lists, tasks, agendas, details), not for one-sentence answers. To update a screen, call it again with the full new content. The user can tap an item: items with `done` get toggled, others are opened.",
   {
     title: z.string().describe("Short heading, e.g. 'Today'"),
     body: z.string().optional().describe("Plain text, for screens that aren't a list"),
