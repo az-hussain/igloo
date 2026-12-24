@@ -19,7 +19,7 @@ import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import crypto from "node:crypto";
 
-const REPLY_DEADLINE_MS = 15_000; // Even's own timeout is undocumented; answer before it might fire
+const REPLY_DEADLINE_MS = 45_000; // Even waits at least 15s; its real limit is undocumented, hang-ups are logged
 const LONG_POLL_MS = 25_000;
 const APP_ACTIVE_MS = 40_000; // app polled this recently => the lens will show late results
 const MAX_JSON = 64 * 1024;
