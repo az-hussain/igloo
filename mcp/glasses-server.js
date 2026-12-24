@@ -32,15 +32,18 @@ async function post(path, body) {
 
 const points = z.array(z.object({ label: z.string(), value: z.number() })).optional()
   .describe("chart: oldest first for line and bar, short labels, at most 40. donut and ranked sort themselves");
-const chart = z.enum(["line", "bar", "donut", "ranked"]).optional()
-  .describe("chart: line for change over time, bar for comparing days or a few items, donut for shares of a whole, ranked for biggest first with longer names (up to 5 show)");
+const chart = z.enum(["line", "bar", "stacked", "donut", "ranked"]).optional()
+  .describe("Required for a chart. line for change over time only, bar for comparing categories, counts by status or a few days, stacked for a total and its parts per label, donut for shares of a whole, ranked for biggest first with longer names (up to 5 show)");
 const value = z.string().optional().describe("stat: the big value, e.g. '$48k'. chart: headline value. goal: how much so far, e.g. '$720k'");
 const unit = z.string().optional().describe("stat, goal: small text after the value, e.g. 'of $1M'. chart: what the points are in, '$' or 'h'");
 const detail = z.string().optional().describe("stat, chart, goal: one supporting line, e.g. 'up 12% on last week'");
 const percent = z.number().optional().describe("goal: percent done, e.g. 72");
 const previous = z.array(z.number()).optional().describe("line chart: the same days last time, drawn faintly behind");
 const previousLabel = z.string().optional().describe("line chart: name for previous, e.g. 'last wk'");
-const half = z.object({ kind: z.enum(["stat", "chart", "goal"]), title: z.string(), value, unit, detail, percent, chart, points, previous }).optional();
+const labels = z.array(z.string()).optional().describe("chart with series: the shared labels along the bottom, e.g. days");
+const series = z.array(z.object({ name: z.string(), values: z.array(z.number()) })).optional()
+  .describe("Several named series over the same labels, instead of points: line takes 2 or 3 (a line may stop early), bar takes 2 (up to 7 labels, e.g. planned vs actual), stacked takes 2 or 3 (up to 12 labels). Most important first. Only for the same unit and similar sizes; otherwise use pair");
+const half = z.object({ kind: z.enum(["stat", "chart", "goal"]), title: z.string(), value, unit, detail, percent, chart, points, previous, labels, series }).optional();
 
 server.tool(
   "show",
@@ -61,7 +64,7 @@ server.tool(
       )
       .optional()
       .describe("list: shown numbered, six at a time; they can say 'more'"),
-    value, unit, detail, percent, chart, points, previous, previousLabel,
+    value, unit, detail, percent, chart, points, previous, previousLabel, labels, series,
     stats: z.array(z.object({ label: z.string(), value: z.string(), detail: z.string().optional() })).optional().describe("stats: two to four, short; detail is a word or two"),
     left: half.describe("pair: left half"),
     right: half.describe("pair: right half"),

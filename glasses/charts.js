@@ -5,7 +5,7 @@ import { c, TONE, LEFT, RIGHT, text, line, block, measure } from "./ink.js";
 
 const FULL = { l: LEFT, r: RIGHT };
 const SHADES = ["#ffffff", "#bbbbbb", "#888888", "#666666", "#4c4c4c"];
-const isHalf = ({ l, r }) => r - l < 400;
+const isHalf = ({ l, r }) => r - l < 300;
 
 export function drawStat(s, b = FULL) {
   const w = b.r - b.l;
@@ -132,7 +132,122 @@ function curve(p, tone, width, dash = []) {
   c.setLineDash([]);
 }
 
+function dot([x, y], tone) {
+  for (const [r, color] of [[10, "#000"], [6, TONE[tone]]]) {
+    c.fillStyle = color;
+    c.beginPath();
+    c.arc(x, y, r, 0, 7);
+    c.fill();
+  }
+}
+
+const INK = [[2, 3.5], [1, 3], [1, 2.5, [2, 8]]]; // tone, width and dashes for each line
+
+/** Two or three lines, each named where it ends. */
+function drawLines(s, b) {
+  const half = isHalf(b);
+  const top = heading(s, b);
+  const bottom = 188;
+  const size = half ? 15 : 17;
+  const names = Math.min(half ? 76 : 140, Math.max(...s.series.map((l) => measure(l.name, size))));
+  const [left, right] = [b.l + 2, b.r - names - 16];
+  const all = s.series.flatMap((l) => l.values);
+  const lo = Math.min(...all);
+  const range = Math.max(...all) - lo;
+  const x = (i) => (s.labels.length > 1 ? left + ((right - left) * i) / (s.labels.length - 1) : left + 6);
+  const y = (v) => (range ? bottom - ((v - lo) / range) * (bottom - top) : (top + bottom) / 2);
+  const ends = s.series.map(({ name, values }, i) => ({ name, i, x: x(values.length - 1), y: y(values.at(-1)) }));
+  [...s.series.entries()].reverse().forEach(([i, { values }]) => {
+    const [tone, width, dash] = INK[i];
+    if (values.length > 1) curve(values.map((v, k) => [x(k), y(v)]), tone, width, dash);
+    dot([ends[i].x, ends[i].y], tone);
+  });
+  const early = ends.filter((e) => e.x < right - 1);
+  for (const e of early) {
+    c.fillStyle = "#000"; // the other lines run on behind it
+    c.fillRect(e.x + 10, e.y - 10 - size, measure(e.name, size) + 8, size + 7);
+    text(e.name, e.x + 14, e.y - 10, size, INK[e.i][0], { max: names + 1, min: 13 });
+  }
+  // Nudge names apart when lines finish close together
+  const order = ends.filter((e) => !early.includes(e)).sort((p, q) => p.y - q.y);
+  const gap = size + 3;
+  order.forEach((e, i) => (e.at = Math.max(e.y, i ? order[i - 1].at + gap : top)));
+  for (let i = order.length - 1, floor = bottom + 4; i >= 0; i--, floor -= gap) order[i].at = Math.min(order[i].at, floor);
+  for (const e of order) text(e.name, b.r, e.at + 6, size, INK[e.i][0], { align: "right", max: names + 1, min: 13 });
+  axisLabels(s.labels.map((label) => ({ label })), x, { l: b.l, r: right + 20 }, -1);
+}
+
+/** Which shade is which. Beside the heading, or under it in half width. @returns where the drawing can start */
+function headingWithKey(s, b, order) {
+  if (isHalf(b)) {
+    const y = heading(s, b) + 2;
+    const slot = (b.r - b.l) / order.length;
+    order.forEach((i, n) => {
+      block(b.l + n * slot, y - 10, 10, 10, SERIES[i], 2);
+      text(s.series[i].name, b.l + n * slot + 15, y, 15, 1, { max: slot - 20, min: 12 });
+    });
+    return y + 18;
+  }
+  const w = Math.min(150, Math.max(...s.series.map((l) => measure(l.name, 17))));
+  order.forEach((i, n) => {
+    block(b.r - w - 20, 14 + n * 22, 12, 12, SERIES[i], 2);
+    text(s.series[i].name, b.r - w, 26 + n * 22, 17, 1, { max: w + 1 });
+  });
+  return Math.max(heading(s, { l: b.l, r: b.r - w - 36 }), 18 + order.length * 22);
+}
+
+const SERIES = [2, 1, 0]; // tones
+
+function drawGroups(s, b) {
+  const step = (b.r - b.l) / s.labels.length;
+  const w = Math.min(48, step * 0.36);
+  const all = s.series.flatMap((l) => l.values);
+  const size = 16;
+  const named = Math.max(...all.map((v) => measure(amount(v, s.unit), size))) < step / 2 - 3;
+  const top = headingWithKey(s, b, [0, 1]) + (named ? 14 : 0);
+  const lo = Math.min(0, ...all);
+  const range = Math.max(0, ...all) - lo || 1;
+  const bottom = 192;
+  const y = (v) => bottom - ((v - lo) / range) * (bottom - top);
+  const mid = (i) => b.l + step * (i + 0.5);
+  s.series.forEach(({ values }, n) => values.forEach((v, i) => {
+    const x = mid(i) + (n ? 1.5 : -1.5 - w);
+    const [from, to] = [Math.min(y(v), y(0)), Math.max(y(v), y(0))];
+    if (to - from >= 1) block(x, from, w, to - from, SERIES[n], v > 0 ? [4, 4, 0, 0] : [0, 0, 4, 4]);
+    if (!named) return;
+    // Over its bar, moved out if it would run into the other one's number
+    const out = Math.max(w / 2 + 1.5, measure(amount(v, s.unit), size) / 2 + 2);
+    text(amount(v, s.unit), mid(i) + (n ? out : -out), from - 6, size, SERIES[n], { align: "center" });
+  }));
+  line([[b.l, y(0)], [b.r, y(0)]], 0, 1.5);
+  axisLabels(s.labels.map((label) => ({ label })), mid, b, -1);
+}
+
+function drawStack(s, b) {
+  const totals = s.labels.map((_, i) => s.series.reduce((n, l) => n + l.values[i], 0));
+  const step = (b.r - b.l) / s.labels.length;
+  const w = Math.min(64, step * 0.66);
+  const names = totals.map((v) => amount(v, s.unit));
+  const named = Math.max(...names.map((n) => measure(n, 18))) < step - 4;
+  const top = headingWithKey(s, b, s.series.map((_, i) => i).reverse()) + (named ? 14 : 0); // key reads top down, like the stack
+  const bottom = 192;
+  const scale = (bottom - top) / (Math.max(...totals) || 1);
+  const mid = (i) => b.l + step * (i + 0.5);
+  totals.forEach((total, i) => {
+    let at = bottom;
+    s.series.forEach(({ values }, n) => {
+      const h = values[i] * scale;
+      if (h >= 1) block(mid(i) - w / 2, at - h, w, h > 4 ? h - 2 : h, SERIES[n]);
+      at -= h;
+    });
+    if (named) text(names[i], mid(i), at - 7, 18, 1, { align: "center" });
+  });
+  line([[b.l, bottom], [b.r, bottom]], 0, 1.5);
+  axisLabels(s.labels.map((label) => ({ label })), mid, b, -1);
+}
+
 function drawLine(s, b) {
+  if (s.series) return drawLines(s, b);
   const top = heading(s, b);
   const bottom = 188;
   const vals = s.points.map((p) => p.value);
@@ -148,17 +263,12 @@ function drawLine(s, b) {
   if (before.length > 1) curve(path(before), 0, 2, [2, 7]);
   if (name) text(name, b.r, Math.min(bottom, y(before.at(-1)) + 6), 17, 1, { align: "right" });
   if (vals.length > 1) curve(path(vals), 2, 3.5);
-  const end = [x(vals.length - 1), y(vals.at(-1))];
-  for (const [r, color] of [[10, "#000"], [6, TONE[2]]]) {
-    c.fillStyle = color;
-    c.beginPath();
-    c.arc(...end, r, 0, 7);
-    c.fill();
-  }
+  dot([x(vals.length - 1), y(vals.at(-1))], 2);
   axisLabels(s.points, x, { l: b.l, r: b.r }, vals.length - 1);
 }
 
 function drawBars(s, b) {
+  if (s.series) return drawGroups(s, b);
   const vals = s.points.map((p) => p.value);
   const step = (b.r - b.l) / vals.length;
   const w = Math.min(64, step * 0.66);
@@ -234,5 +344,5 @@ function drawRanked(s, b) {
   });
 }
 
-const CHARTS = { line: drawLine, bar: drawBars, donut: drawDonut, ranked: drawRanked };
+const CHARTS = { line: drawLine, bar: drawBars, stacked: drawStack, donut: drawDonut, ranked: drawRanked };
 export const drawChart = (s, b = FULL) => CHARTS[s.chart](s, b);

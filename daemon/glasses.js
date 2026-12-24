@@ -236,7 +236,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         texts ? `\nRecent iMessages with them, for context only (already handled):\n${texts}` : "",
         "",
         "This is NOT an iMessage: do not reply with the imsg tool. The lens has two places, visible together:",
-        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), stats (two to four), chart (line, bar, donut, ranked), goal (progress), pair (two of those side by side), agenda, timer, steps (instructions, one at a time), text. You send the data; it's drawn for you. Use html only when none of them can do it.",
+        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), stats (two to four), chart (line, bar, stacked, donut, ranked; line and bar can compare a few series), goal (progress), pair (two of those side by side), agenda, timer, steps (instructions, one at a time), text. You send the data; it's drawn for you. Use html only when none of them can do it.",
         "- REPLY LINE, your final output: you talking to them, under the main screen. It's for what you did, an answer, or a question back.",
         "They read both at once, so never say the same thing in both. If the answer is just a sentence (\"it's empty\", \"at 3pm\"), don't call show; reply. If you do call show, the reply adds to it (\"Two left.\") and doesn't describe it.",
         "- If you change something the screen shows, make the real change first, then call show again with the full updated screen. Keep the title, kind and item ids the same.",

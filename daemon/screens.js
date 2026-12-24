@@ -15,7 +15,9 @@ const PICTURE = { width: 576, height: 228 };
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 const MAX_CONFIRM = 1500;
-const CHARTS = ["line", "bar", "donut", "ranked"];
+const CHARTS = ["line", "bar", "stacked", "donut", "ranked"];
+const MOST_SERIES = { line: 3, bar: 2, stacked: 3 };
+const MOST_GROUPS = { line: MAX_POINTS, bar: 7, stacked: 12 };
 const HALVES = ["stat", "chart", "goal"]; // what can share the lens with another
 
 const line = (v, max) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
@@ -37,6 +39,27 @@ function time(v, now) {
   const ms = hm ? new Date(now).setHours(+hm[1], +hm[2], 0, 0) : Date.parse(v);
   if (!Number.isFinite(ms)) throw new Error(`can't read the time "${v}"; use HH:MM (24-hour) or ISO`);
   return ms;
+}
+
+const finite = (v) => typeof v === "number" && Number.isFinite(v);
+
+/** Two or three named series over the same labels. */
+function several(r, chart) {
+  const most = MOST_SERIES[chart];
+  if (!most) throw new Error(`${chart} takes points, not series`);
+  if (r.previous) throw new Error("use series or previous, not both");
+  const labels = list(r.labels, "labels", MOST_GROUPS[chart]).map((l) => line(l, 12));
+  const series = list(r.series, "series", most).map((s, i) => {
+    const name = need(line(s?.name, 16), `name for series ${i + 1}`);
+    const values = list(s.values, `values for ${name}`, labels.length);
+    if (!values.every(finite)) throw new Error(`values for ${name} must be numbers`);
+    // A line can stop early, at today; a bar can't
+    if (chart !== "line" && values.length !== labels.length) throw new Error(`${name} needs ${labels.length} values, one per label`);
+    if (chart === "stacked" && values.some((v) => v < 0)) throw new Error("stacked can't show negative numbers; use bar");
+    return { name, values };
+  });
+  if (series.length < 2) throw new Error("series needs at least two; use points for one");
+  return { labels, series };
 }
 
 const KINDS = {
@@ -88,21 +111,22 @@ const KINDS = {
     return { left: half("left"), right: half("right") };
   },
   chart(r) {
+    const { chart } = r;
+    if (!CHARTS.includes(chart)) throw new Error(`chart must be one of ${CHARTS.join(", ")}: line for change over time, bar for comparing, donut for shares of a whole, ranked for longer names`);
+    const head = { chart, value: line(r.value, 16), unit: line(r.unit, 6), detail: line(r.detail, 60) };
+    if (r.series || chart === "stacked") return { ...head, ...several(r, chart) };
     const points = list(r.points, "points", MAX_POINTS).map((p, i) => {
-      if (typeof p?.value !== "number" || !Number.isFinite(p.value)) throw new Error(`point ${i + 1} needs a number`);
-      return { label: line(p.label, ["donut", "ranked"].includes(r.chart) ? 40 : 12), value: p.value };
+      if (!finite(p?.value)) throw new Error(`point ${i + 1} needs a number`);
+      return { label: line(p.label, ["donut", "ranked"].includes(chart) ? 40 : 12), value: p.value };
     });
-    const chart = r.chart ?? "line";
-    if (!CHARTS.includes(chart)) throw new Error(`chart must be one of ${CHARTS.join(", ")}`);
     if (["donut", "ranked"].includes(chart)) {
       if (points.some((p) => p.value < 0)) throw new Error(`${chart} can't show negative numbers; use bar`);
       if (!points.some((p) => p.value > 0)) throw new Error("every value is 0, so there's nothing to draw; just say so");
     }
-    const out = { chart, points, value: line(r.value, 16), unit: line(r.unit, 6), detail: line(r.detail, 60) };
-    if (chart !== "line" || !r.previous) return out;
+    if (chart !== "line" || !r.previous) return { ...head, points };
     const previous = list(r.previous, "previous", MAX_POINTS);
-    if (!previous.every((v) => typeof v === "number" && Number.isFinite(v))) throw new Error("previous must be numbers");
-    return { ...out, previous, previousLabel: line(r.previousLabel, 12) || "before" };
+    if (!previous.every(finite)) throw new Error("previous must be numbers");
+    return { ...head, points, previous, previousLabel: line(r.previousLabel, 12) || "before" };
   },
   agenda(r, now) {
     const events = list(r.events, "events", MAX_ITEMS).map((e, i) => {
@@ -146,7 +170,8 @@ const TEXT = {
   stat: (s) => [[s.value, s.unit].filter(Boolean).join(" "), s.detail],
   timer: (s) => [`${countdown(s.endsAt, Date.now())} left`],
   chart: (s) => [
-    s.value, s.detail, s.points.map((p) => `${p.label} ${amount(p.value, s.unit)}`.trim()).join(", "),
+    s.value, s.detail, s.points?.map((p) => `${p.label} ${amount(p.value, s.unit)}`.trim()).join(", "),
+    ...(s.series ?? []).map(({ name, values }) => `${name}: ${values.map((v, i) => `${s.labels[i]} ${amount(v, s.unit)}`.trim()).join(", ")}`),
     s.previous && `${s.previousLabel}: ${s.previous.map((v) => amount(v, s.unit)).join(", ")}`,
   ],
   stats: (s) => s.stats.map((x) => [`${x.label}:`, x.value, x.detail && `(${x.detail})`].filter(Boolean).join(" ")),

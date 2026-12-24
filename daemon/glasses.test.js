@@ -165,7 +165,7 @@ test("bad screens are refused with a reason", () => {
   assert.throws(() => normalizeScreen({ title: "x" }), /body is required/);
   assert.throws(() => normalizeScreen({ items: [{ id: 1, text: "a" }, { id: 1, text: "b" }] }), /duplicate/);
   assert.throws(() => normalizeScreen({ kind: "constructor" }), /unknown kind/);
-  assert.throws(() => normalizeScreen({ kind: "chart", points: [{ label: "a", value: "9" }] }), /needs a number/);
+  assert.throws(() => normalizeScreen({ kind: "chart", chart: "bar", points: [{ label: "a", value: "9" }] }), /needs a number/);
   assert.throws(() => normalizeScreen({ kind: "agenda", events: [{ title: "x", start: "soon" }] }), /can't read the time/);
   assert.equal(screenToText(normalizeScreen({ title: "T", body: "B" })), "T\nB");
 });
@@ -463,13 +463,24 @@ test("charts, numbers and pairs are checked", () => {
   const points = [{ label: "a", value: 1 }, { label: "b", value: 3 }];
   const bad = (raw, why) => assert.throws(() => normalizeScreen({ title: "T", ...raw }), why);
   bad({ kind: "chart", chart: "pie", points }, /must be one of/);
+  bad({ kind: "chart", points }, /must be one of/);
+  const two = [{ name: "Plan", values: [1, 2] }, { name: "Real", values: [2] }];
+  const many = (chart, series, more = {}) => ({ kind: "chart", chart, labels: ["a", "b"], series, ...more });
+  bad(many("bar", two), /Real needs 2 values/);
+  bad(many("line", [two[0]]), /at least two/);
+  bad(many("bar", [two[0], two[0], two[0]]), /at most 2 series/);
+  bad(many("stacked", [two[0], { name: "x", values: [-1, 2] }]), /negative/);
+  bad(many("stacked", undefined), /series/);
+  bad(many("donut", two), /takes points/);
+  bad(many("line", two, { previous: [1] }), /not both/);
+  assert.equal(screenToText(normalizeScreen({ title: "T", ...many("line", two, { unit: "h" }) })), "T\nPlan: a 1h, b 2h\nReal: a 2h");
   bad({ kind: "chart", chart: "donut", points: [{ label: "a", value: 0 }] }, /nothing to draw/);
   bad({ kind: "chart", chart: "ranked", points: [{ label: "a", value: -1 }] }, /negative/);
   bad({ kind: "stats", stats: [{ label: "a", value: "1" }] }, /2 to 4/);
   bad({ kind: "goal" }, /percent/);
   bad({ kind: "steps", steps: ["a"], step: 2 }, /step must be/);
   bad({ kind: "pair", left: { kind: "stat", value: "1" }, right: { kind: "pair" } }, /right must be/);
-  const pair = normalizeScreen({ kind: "pair", title: "Q4", left: { kind: "goal", title: "Target", percent: 72 }, right: { kind: "chart", title: "Weekly", points, unit: "$", previous: [2, 2] } });
+  const pair = normalizeScreen({ kind: "pair", title: "Q4", left: { kind: "goal", title: "Target", percent: 72 }, right: { kind: "chart", chart: "line", title: "Weekly", points, unit: "$", previous: [2, 2] } });
   assert.equal(screenToText(pair), "Q4\nTarget\n72%\nWeekly\na $1, b $3\nbefore: $2, $2");
 });
 
