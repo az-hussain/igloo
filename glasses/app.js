@@ -1,5 +1,6 @@
 import { waitForEvenAppBridge, OsEventTypeList as Ev } from "@evenrealities/even_hub_sdk";
 import { render, moveCursor, carryCursor } from "./view.js";
+import { createEars } from "./ears.js";
 
 const token = new URLSearchParams(location.search).get("t") || "";
 const MAX_TALK_MS = 30_000;
@@ -30,7 +31,9 @@ async function sync() {
       rev = s.rev;
       cursor = carryCursor(view.screen, s.screen, cursor);
       Object.assign(view, { screen: s.screen, note: s.note, thinking: s.thinking, offline: false });
+      doneTurn = s.done;
       draw();
+      listenAgain();
     } catch (e) {
       view.offline = true;
       if (e.status === 401) view.screen = { title: "Not paired", body: "Wrong or missing token.", items: [] };
@@ -59,8 +62,8 @@ const box = (containerID, containerName, yPosition, height, textColor, isEventCa
 });
 const BOXES = {
   head: box(1, "head", 0, 34, 2, 0),
-  body: box(2, "body", 38, 212, 4, 1),
-  foot: box(3, "foot", 254, 34, 2, 0),
+  body: box(2, "body", 34, 168, 4, 1),
+  foot: box(3, "foot", 202, 86, 2, 0),
 };
 
 const LENS_TIMEOUT_MS = 4000;
@@ -103,48 +106,94 @@ async function draw() {
 
 // ── Talking ─────────────────────────────────────────────────────────────────
 
-let chunks = [];
-let talkTimer = null;
+//
+// A conversation is: listen, send, wait for the answer, listen again. It ends
+// after a stretch of quiet, a goodbye, or a double-tap. The mic is only on
+// while the lens says "Listening...".
 
-async function startTalking() {
-  if (view.listening) return;
-  chunks = [];
+const MAX_MISSES = 2;
+let ears = null; // non-null while the mic is on
+let talkTimer = null;
+let talking = false; // in a conversation
+let waitingFor = 0; // turn whose answer reopens the mic
+let doneTurn = 0;
+let misses = 0;
+
+async function listen() {
+  if (ears) return;
+  const mine = (ears = createEars());
+  waitingFor = 0;
   view.listening = true;
   draw();
-  talkTimer = setTimeout(stopTalking, MAX_TALK_MS);
-  if (!(await bridge.audioControl(true))) {
-    clearTimeout(talkTimer);
-    view.listening = false;
-    view.note = "Microphone unavailable";
-    draw();
+  // Wall clock as well as audio time, in case the mic goes silent on us
+  talkTimer = setTimeout(() => finishUtterance(), MAX_TALK_MS);
+  const ok = await bridge.audioControl(true).catch(() => false);
+  if (!ok && ears === mine) endConversation("Microphone unavailable");
+}
+
+async function micOff() {
+  clearTimeout(talkTimer);
+  ears = null;
+  view.listening = false;
+  await bridge.audioControl(false).catch(() => {});
+}
+
+function startConversation() {
+  talking = true;
+  misses = 0;
+  return listen();
+}
+
+function endConversation(note = "") {
+  talking = false;
+  waitingFor = 0;
+  view.note = note;
+  const off = ears ? micOff() : null;
+  draw();
+  return off;
+}
+
+async function finishUtterance() {
+  if (!ears) return;
+  if (!ears.heardSpeech()) return endConversation();
+  const audio = new Blob(ears.audio());
+  view.thinking = true;
+  const off = micOff();
+  draw();
+  await off;
+  try {
+    const heard = await call("/glasses/audio", {
+      body: audio,
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-selected": encodeURIComponent(view.screen?.items[cursor]?.id ?? ""),
+      },
+    });
+    misses = 0;
+    if (heard.end) {
+      view.thinking = false;
+      return endConversation();
+    }
+    if (talking && !ears) waitingFor = heard.turn;
+    listenAgain(); // the answer may already be in
+  } catch (e) {
+    view.thinking = false;
+    if (e.status === 422 && talking && ++misses < MAX_MISSES) return listen();
+    endConversation(e.status ? e.message : "Couldn't reach the Mac");
   }
 }
 
-async function stopTalking({ cancel = false } = {}) {
-  if (!view.listening) return;
-  clearTimeout(talkTimer);
-  view.listening = false;
-  view.thinking = !cancel;
-  draw();
-  await bridge.audioControl(false);
-  const audio = new Blob(chunks);
-  chunks = [];
-  if (cancel) return;
-  const heard = await send("/glasses/audio", {
-    body: audio,
-    headers: { "content-type": "application/octet-stream", "x-selected": encodeURIComponent(view.screen?.items[cursor]?.id ?? "") },
-  });
-  if (!heard) {
-    view.thinking = false;
-    draw();
-  }
+function listenAgain() {
+  if (talking && !ears && waitingFor && doneTurn >= waitingFor) listen();
 }
 
 // ── Input ───────────────────────────────────────────────────────────────────
 
 function onEvent(event) {
   if (event.audioEvent) {
-    if (view.listening) chunks.push(event.audioEvent.audioPcm);
+    const verdict = ears?.hear(event.audioEvent.audioPcm);
+    if (verdict === "done") finishUtterance();
+    if (verdict === "quiet") endConversation();
     return;
   }
   const input = event.sysEvent ?? event.textEvent;
@@ -159,16 +208,21 @@ function onEvent(event) {
       cursor = moveCursor(cursor, 1, items.length);
       return draw();
     case Ev.LONG_PRESS_EVENT:
-      return startTalking();
+      return startConversation();
     case Ev.LONG_PRESS_RELEASE_EVENT:
-      return stopTalking();
+      // Talked while holding: send now. Just held briefly: keep listening hands-free.
+      return ears?.heardSpeech() ? finishUtterance() : undefined;
     case Ev.CLICK_EVENT:
-      if (view.listening) return stopTalking();
+      if (ears) return finishUtterance();
       if (items[cursor]) return post("/glasses/select", { screenId: view.screen.id, itemId: items[cursor].id });
-      return startTalking();
+      return startConversation();
     case Ev.DOUBLE_CLICK_EVENT:
-      if (view.listening) return stopTalking({ cancel: true });
+      if (talking) return endConversation();
       return bridge.shutDownPageContainer(1);
+    case Ev.FOREGROUND_EXIT_EVENT:
+    case Ev.ABNORMAL_EXIT_EVENT:
+    case Ev.SYSTEM_EXIT_EVENT:
+      return endConversation(); // never leave the mic on behind another screen
   }
 }
 

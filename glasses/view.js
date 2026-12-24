@@ -1,6 +1,6 @@
 /** Pure view logic: state in, three strings out. No SDK, so it runs in tests. */
 
-export const VISIBLE = 7;
+export const VISIBLE = 6;
 const LINE = 42;
 
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 3).trimEnd() + "..." : s);
@@ -31,13 +31,17 @@ export function render({ screen, note, thinking, listening, offline }, cursor) {
       .join("\n");
     head += `  ${cursor + 1}/${items.length}`;
   }
-  const foot = offline
+  const status = offline
     ? "Reconnecting..."
     : listening
       ? "Listening..."
       : thinking
         ? "Thinking..."
-        : note || (items.length ? "Tap: select   Hold: talk" : "Hold to talk");
+        : items.length
+          ? "Tap: select   Hold: talk"
+          : "Hold to talk";
+  // Atlas's last words stay readable while the mic is open for the next thing
+  const foot = `${note ? clip(note, 110) : ""}\n${status}`;
   // Empty strings are not valid container content
-  return { head: clip(head, 50), body: body || " ", foot: clip(foot, 60) };
+  return { head: clip(head, 50), body: body || " ", foot };
 }

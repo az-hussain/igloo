@@ -25,7 +25,8 @@ const APP_ACTIVE_MS = 40_000; // app polled this recently => the lens will show 
 const MAX_JSON = 64 * 1024;
 const MAX_AUDIO = 2 * 1024 * 1024; // ~65s of 16kHz s16le mono
 const MAX_ITEMS = 50;
-const NOTE_MAX = 60; // one footer line on the lens
+const NOTE_MAX = 110; // two footer lines on the lens
+const GOODBYE = /^(ok(ay)?|alright|no)?\s*(that'?s (all|it)( for now)?|stop( listening)?|never ?mind|(thanks|thank you)( atlas)?|(good)?bye)$/;
 const RECENT_TURN_MS = 2 * 60 * 60 * 1000;
 
 export function loadGlassesConfig(home) {
@@ -138,7 +139,8 @@ function bearerMatches(req, expected) {
  */
 export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts, log }) {
   // Time-based start, so an app that outlives a daemon restart never holds a matching stale rev
-  const state = { rev: Date.now(), screen: null, note: "", pending: 0 };
+  const state = { rev: Date.now(), screen: null, note: "", pending: 0, done: Date.now() };
+  let issued = state.done; // turn ids; time-based for the same reason
   const waiters = new Set();
   const turns = []; // recent exchanges, surfaced to the owner's iMessage session
   let lastPollAt = 0;
@@ -155,7 +157,7 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
     return screen;
   }
 
-  async function ask(text, { selected = "", source }) {
+  async function ask(text, { selected = "", source, turn = ++issued }) {
     bump({ pending: state.pending + 1, note: "" });
     const before = state.screen;
     try {
@@ -189,7 +191,7 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
       bump({ note: "Something went wrong. Try again." });
       throw e;
     } finally {
-      bump({ pending: state.pending - 1 });
+      bump({ pending: state.pending - 1, done: Math.max(state.done, turn) });
     }
   }
 
@@ -273,8 +275,11 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
       return json(res, 502, { error: "Couldn't transcribe that" });
     }
     if (!text) return json(res, 422, { error: "Didn't catch that" });
-    json(res, 202, { text });
-    askInBackground(text, { selected: selectedText(decodeURIComponent(req.headers["x-selected"] || "")), source: "voice" });
+    if (GOODBYE.test(text.toLowerCase().replace(/[^a-z' ]/g, "").trim())) return json(res, 200, { text, end: true });
+    const turn = ++issued;
+    json(res, 202, { text, turn });
+    askInBackground(text, {
+      turn, selected: selectedText(decodeURIComponent(req.headers["x-selected"] || "")), source: "voice" });
   }
 
   const selectedText = (id) => state.screen?.items.find((i) => i.id === String(id ?? ""))?.text || "";
@@ -285,7 +290,7 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
       clearTimeout(timer);
       waiters.delete(send);
       lastPollAt = Date.now();
-      json(res, 200, { rev: state.rev, screen: state.screen, note: state.note, thinking: state.pending > 0 });
+      json(res, 200, { rev: state.rev, screen: state.screen, note: state.note, thinking: state.pending > 0, done: state.done });
     };
     const timer = setTimeout(send, LONG_POLL_MS);
     res.on("close", () => {
@@ -300,6 +305,7 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
     "/app/": ["glasses/index.html", "text/html; charset=utf-8"],
     "/app/app.js": ["glasses/app.js", "text/javascript; charset=utf-8"],
     "/app/view.js": ["glasses/view.js", "text/javascript; charset=utf-8"],
+    "/app/ears.js": ["glasses/ears.js", "text/javascript; charset=utf-8"],
     "/app/sdk.js": [
       "daemon/node_modules/@evenrealities/even_hub_sdk/dist/index.js",
       "text/javascript; charset=utf-8",

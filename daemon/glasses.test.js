@@ -2,6 +2,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createGlasses, normalizeScreen, screenToText, pcmToWav } from "./glasses.js";
+import { createEars } from "../glasses/ears.js";
 import { render, carryCursor, moveCursor, VISIBLE } from "../glasses/view.js";
 
 const open = [];
@@ -123,9 +124,48 @@ test("list view scrolls with the cursor and keeps the highlight on its item", ()
   assert.equal(moveCursor(0, -1, 3), 0);
 });
 
+test("the last reply stays visible while listening", () => {
+  assert.equal(render({ screen: null, note: "Added.", listening: true }, 0).foot, "Added.\nListening...");
+});
+
 test("wav header matches the audio", () => {
   const wav = pcmToWav(Buffer.alloc(3200));
   assert.equal(wav.length, 3244);
   assert.equal(wav.readUInt32LE(40), 3200);
   assert.equal(wav.readUInt32LE(24), 16000);
+});
+
+const tone = (amp, ms = 100) => {
+  const a = new Int16Array(ms * 16);
+  for (let i = 0; i < a.length; i++) a[i] = amp * Math.sin(i / 5);
+  return new Uint8Array(a.buffer);
+};
+const feed = (ears, amp, ms) => {
+  for (let t = 100; t <= ms; t += 100) {
+    const v = ears.hear(tone(amp));
+    if (v) return `${v}@${t}`;
+  }
+  return null;
+};
+
+test("ears: a pause ends an utterance, a short gap doesn't", () => {
+  const e = createEars();
+  assert.equal(feed(e, 20, 3000), null);
+  assert.equal(feed(e, 4000, 800), null);
+  assert.equal(feed(e, 20, 600), null);
+  assert.equal(feed(e, 4000, 500), null);
+  assert.equal(feed(e, 20, 5000), "done@1000");
+  const ms = e.audio().reduce((n, c) => n + c.byteLength, 0) / 32;
+  assert.equal(ms, 500 + 800 + 600 + 500 + 1000); // leading silence trimmed to the pre-roll
+});
+
+test("ears: silence, a bump and steady noise all time out as quiet", () => {
+  assert.equal(feed(createEars(), 20, 20000), "quiet@10000");
+  const bump = createEars();
+  feed(bump, 20, 1000);
+  feed(bump, 4000, 100);
+  assert.match(feed(bump, 20, 20000), /^quiet/);
+  const street = createEars();
+  feed(street, 150, 1000);
+  assert.match(feed(street, 300, 20000), /^quiet/);
 });
