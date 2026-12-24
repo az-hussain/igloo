@@ -1,0 +1,152 @@
+/** What the agent can put on the lens: validation, plain-text versions, and HTML rendering. */
+
+import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import crypto from "node:crypto";
+import { clock, countdown } from "../glasses/view.js";
+
+const MAX_ITEMS = 50;
+const MAX_POINTS = 40;
+const MAX_STAY_S = 3600;
+const MAX_HTML = 40_000;
+const PICTURE = { width: 576, height: 228 };
+const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+const line = (v, max) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+
+function need(v, what) {
+  if (!v) throw new Error(`${what} is required`);
+  return v;
+}
+
+function list(v, what, max) {
+  if (!Array.isArray(v) || !v.length) throw new Error(`${what} must be a non-empty array`);
+  if (v.length > max) throw new Error(`at most ${max} ${what}`);
+  return v;
+}
+
+/** "14:30" today, or anything Date can parse. */
+function time(v, now) {
+  const hm = /^(\d{1,2}):(\d{2})$/.exec(String(v ?? "").trim());
+  const ms = hm ? new Date(now).setHours(+hm[1], +hm[2], 0, 0) : Date.parse(v);
+  if (!Number.isFinite(ms)) throw new Error(`can't read the time "${v}"; use HH:MM (24-hour) or ISO`);
+  return ms;
+}
+
+const KINDS = {
+  text: (r) => ({ body: need(String(r.body ?? "").trim().slice(0, 4000), "body") }),
+  list(r) {
+    const ids = new Set();
+    const items = list(r.items, "items", MAX_ITEMS).map((it, i) => {
+      const id = String(it?.id ?? i + 1);
+      const text = need(line(it?.text, 200), `text for item ${i + 1}`);
+      if (ids.has(id)) throw new Error(`duplicate item id "${id}"`);
+      ids.add(id);
+      return typeof it.done === "boolean" ? { id, text, done: it.done } : { id, text };
+    });
+    return { items };
+  },
+  stat: (r) => ({ value: need(line(r.value, 16), "value"), unit: line(r.unit, 24), detail: line(r.detail, 80) }),
+  timer(r, now) {
+    const minutes = Number(r.minutes);
+    if (!(minutes > 0 && minutes <= 24 * 60)) throw new Error("minutes must be between 0 and 1440");
+    return { startedAt: now, endsAt: now + minutes * 60_000 };
+  },
+  chart(r) {
+    const points = list(r.points, "points", MAX_POINTS).map((p, i) => {
+      if (typeof p?.value !== "number" || !Number.isFinite(p.value)) throw new Error(`point ${i + 1} needs a number`);
+      return { label: line(p.label, 12), value: p.value };
+    });
+    return { chart: r.chart === "bar" ? "bar" : "line", points, value: line(r.value, 16), detail: line(r.detail, 60) };
+  },
+  agenda(r, now) {
+    const events = list(r.events, "events", MAX_ITEMS).map((e, i) => {
+      const start = time(e?.start, now);
+      const end = e.end ? time(e.end, now) : start + 30 * 60_000;
+      if (end <= start) throw new Error(`event ${i + 1} ends before it starts`);
+      return { title: need(line(e.title, 80), `title for event ${i + 1}`), start, end };
+    });
+    return { events: events.sort((a, b) => a.start - b.start) };
+  },
+  html(r) {
+    const html = need(String(r.html ?? "").trim(), "html");
+    if (html.length > MAX_HTML) throw new Error(`html is over ${MAX_HTML} characters`);
+    return { html };
+  },
+};
+
+/** Validate an agent-supplied screen. Throws with a message the agent can act on. */
+export function normalizeScreen(raw, previous = null, now = Date.now()) {
+  const kind = raw?.kind ?? (raw?.items?.length ? "list" : "text");
+  if (!Object.hasOwn(KINDS, kind)) throw new Error(`unknown kind "${kind}"`);
+  const title = line(raw.title, 60);
+  // Updating the same screen keeps its settings unless told otherwise
+  const same = previous && previous.kind === kind && previous.title === title ? previous : null;
+  const stay = raw.stay ?? same?.stay;
+  if (stay !== undefined && !(Number(stay) > 0)) throw new Error("stay must be a number of seconds");
+  return {
+    id: crypto.randomUUID(),
+    kind,
+    title,
+    ...KINDS[kind](raw, now),
+    ...(stay === undefined ? {} : { stay: Math.min(MAX_STAY_S, Math.max(5, Number(stay))) }),
+    ongoing: Boolean(raw.ongoing ?? same?.ongoing),
+    page: same?.page ?? 0,
+  };
+}
+
+const TEXT = {
+  text: (s) => [s.body],
+  list: (s) => s.items.map((it, i) => `${i + 1}. ${it.done === undefined ? "" : it.done ? "[x] " : "[ ] "}${it.text}`),
+  stat: (s) => [[s.value, s.unit].filter(Boolean).join(" "), s.detail],
+  timer: (s) => [`${countdown(s.endsAt, Date.now())} left`],
+  chart: (s) => [s.value, s.detail, s.points.map((p) => `${p.label} ${p.value}`.trim()).join(", ")],
+  agenda: (s) => s.events.map((e) => `${clock(e.start)} ${e.title}`),
+  html: (s) => [s.html.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 600)],
+};
+
+/** The same screen as plain text, for "Hey Even" answers and prompts. */
+export const screenToText = (s) => [s.title, ...TEXT[s.kind](s)].filter(Boolean).join("\n");
+
+/**
+ * Render agent-written HTML to a lens-sized PNG. The page gets no scripts, no
+ * network and no local files, whatever the markup asks for.
+ */
+export function renderHtml(html, chrome = CHROME) {
+  const dir = mkdtempSync(join(tmpdir(), "glasses-html-"));
+  const page = join(dir, "page.html");
+  const png = join(dir, "page.png");
+  const { width, height } = PICTURE;
+  const safe = html.replace(/<\/?(meta|base|link|script|iframe|object|embed|html|head|body|!doctype)\b[^>]*>/gi, "");
+  writeFileSync(page, `<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">
+<style>*{box-sizing:border-box}html,body{margin:0;width:${width}px;height:${height}px;overflow:hidden;background:#000;color:#fff;font:500 22px/1.25 "Avenir Next",system-ui,sans-serif}</style>
+<body>${safe}</body>`);
+  return new Promise((ok, fail) => {
+    const child = spawn(chrome, [
+      "--headless=new", `--user-data-dir=${join(dir, "profile")}`, "--no-first-run", "--disable-extensions",
+      "--host-resolver-rules=MAP * ~NOTFOUND", "--hide-scrollbars", "--force-device-scale-factor=1",
+      `--window-size=${width},${height}`, `--screenshot=${png}`, `file://${page}`,
+    ], { stdio: "ignore" });
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(ready);
+      clearTimeout(limit);
+      child.kill("SIGKILL");
+      let image;
+      try { image = readFileSync(png); } catch {}
+      setTimeout(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }), 500).unref();
+      image?.length ? ok(image) : fail(new Error(error || "couldn't render that HTML"));
+    };
+    // Chrome can linger after writing the picture; don't wait for it to exit
+    const written = () => { try { return readFileSync(png).subarray(-8).includes("IEND"); } catch { return false; } };
+    const ready = setInterval(() => written() && finish(), 60);
+    const limit = setTimeout(() => finish("rendering timed out"), 12_000);
+    child.on("error", (e) => finish(e.message));
+    child.on("close", () => finish());
+  });
+}

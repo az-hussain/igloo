@@ -268,9 +268,9 @@ function enqueueSchedule(schedule) {
   pump();
 }
 
-function enqueueGlasses(prompt) {
+function enqueueGlasses(prompt, onTool) {
   return new Promise((ok, fail) => {
-    laneFor(`${GLASSES.owner}-glasses`).queue.push({ kind: "glasses", prompt, ok, fail });
+    laneFor(`${GLASSES.owner}-glasses`).queue.push({ kind: "glasses", prompt, onTool, ok, fail });
     pump();
   });
 }
@@ -290,7 +290,7 @@ function pump() {
         if (item.kind === "message") {
           await dispatch(item.meta, item.messages);
         } else if (item.kind === "glasses") {
-          await dispatchGlasses(laneKey, item.prompt).then(item.ok, item.fail);
+          await dispatchGlasses(laneKey, item.prompt, item.onTool).then(item.ok, item.fail);
         } else {
           await dispatchSchedule(item.schedule);
         }
@@ -306,7 +306,7 @@ function pump() {
 
 // ── Glasses ─────────────────────────────────────────────────────────────────
 
-/** Flags that give a turn the `show` tool, so the owner's texts and routines can put up a screen too. */
+/** Flags that give a turn the glasses tools, so the owner's texts and routines can put up a screen too. */
 function glassesArgs() {
   if (!GLASSES) return [];
   const mcp = {
@@ -319,13 +319,13 @@ function glassesArgs() {
     },
   };
   // `=` form: both flags are variadic and would otherwise swallow the prompt
-  return [`--mcp-config=${JSON.stringify(mcp)}`, "--allowedTools=mcp__glasses__show"];
+  return [`--mcp-config=${JSON.stringify(mcp)}`, "--allowedTools=mcp__glasses__show,mcp__glasses__home,mcp__glasses__nudge"];
 }
 
-function dispatchGlasses(sessionKey, prompt) {
+function dispatchGlasses(sessionKey, prompt, onTool = () => {}) {
   return new Promise((ok, fail) => {
     const { id: sid, isNew } = getOrCreateSession(sessionKey);
-    const args = ["--print", "--model", GLASSES.model || MODEL, ...glassesArgs()];
+    const args = ["--print", "--output-format", "stream-json", "--verbose", "--model", GLASSES.model || MODEL, ...glassesArgs()];
     args.push(isNew ? "--session-id" : "--resume", sid);
     args.push(isNew ? buildContext() + prompt : prompt);
     log(`GLASSES SPAWN: ${sid} [session=${sessionKey}]`);
@@ -335,9 +335,15 @@ function dispatchGlasses(sessionKey, prompt) {
       stdio: ["ignore", "pipe", "pipe"],
       env: cleanEnv(),
     });
-    let stdout = "";
+    let result = null;
     let stderr = "";
-    claude.stdout.on("data", (d) => (stdout += d));
+    createInterface({ input: claude.stdout }).on("line", (line) => {
+      let event;
+      try { event = JSON.parse(line); } catch { return; }
+      if (event.type === "result") result = event;
+      if (event.type !== "assistant") return;
+      for (const part of event.message?.content ?? []) if (part.type === "tool_use") onTool(part.name);
+    });
     claude.stderr.on("data", (d) => (stderr += d));
     const killTimer = setTimeout(() => claude.kill("SIGTERM"), MESSAGE_TIMEOUT_MINUTES * 60 * 1000);
     const failed = (err) => {
@@ -349,8 +355,8 @@ function dispatchGlasses(sessionKey, prompt) {
     claude.on("error", failed);
     claude.on("close", (code) => {
       clearTimeout(killTimer);
-      if (code === 0) ok(stdout);
-      else failed(new Error(`claude exit ${code}: ${(stderr || stdout).slice(0, 200)}`));
+      if (code === 0 && result && !result.is_error) ok(result.result ?? "");
+      else failed(new Error(`claude exit ${code}: ${(stderr || result?.result || "no result").slice(0, 200)}`));
     });
   });
 }
@@ -387,7 +393,7 @@ function textOwner(text) {
 
 const glasses =
   GLASSES &&
-  createGlasses({ config: GLASSES, codeDir: CODE_DIR, runTurn: enqueueGlasses, textOwner, recentTexts, log });
+  createGlasses({ config: GLASSES, igloo: IGLOO_HOME, codeDir: CODE_DIR, runTurn: enqueueGlasses, textOwner, recentTexts, log });
 
 // ── Dispatch to Claude ──────────────────────────────────────────────────────
 

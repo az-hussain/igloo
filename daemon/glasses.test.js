@@ -1,18 +1,22 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { createGlasses, normalizeScreen, screenToText, pcmToWav } from "./glasses.js";
+import { createGlasses, localCommand, doingLabel, pcmToWav } from "./glasses.js";
+import { normalizeScreen, screenToText } from "./screens.js";
+import { countTasks, tidyEvents } from "./home.js";
 import { createEars } from "../glasses/ears.js";
-import { render, carryCursor, moveCursor, VISIBLE } from "../glasses/view.js";
+import { createLook } from "../glasses/look.js";
+import { recall, textPage, pageCount, agendaPage, strip, homeView, dayLine, span, countdown } from "../glasses/view.js";
 
 const open = [];
 after(() => open.forEach((s) => { s.closeAllConnections(); s.close(); }));
 
-async function hub(runTurn) {
+async function hub(runTurn, events = async () => []) {
   const g = createGlasses({
     config: { port: 0, token: "phone", agentToken: "agent", owner: "me" },
     codeDir: new URL("..", import.meta.url).pathname,
-    runTurn: (p) => runTurn(p, api),
+    runTurn: (p, onTool) => runTurn(p, api, onTool),
+    events,
     textOwner: () => {},
     recentTexts: async () => "",
     log: () => {},
@@ -61,31 +65,65 @@ test("Hey Even gets the reply plus the screen the agent put up", async () => {
   assert.equal(data.choices[0].message.content, "Here you go.\n\nToday\n1. [ ] Milk\n2. [ ] Eggs");
 });
 
-test("the agent is told what is on screen and highlighted", async () => {
+test("the agent is told what is showing, home or its own screen", async () => {
   let prompt;
-  const api = await hub(async (p) => ((prompt = p), "ok"));
-  await api("/glasses/screen", LIST, "agent");
-  await api("/glasses/say", { text: "mark this done", selected: "b" });
+  const start = Date.now() + 3_600_000;
+  const api = await hub(async (p) => ((prompt = p), "ok"), async () => [{ title: "Board prep", start, end: start + 1 }]);
+  await api("/glasses/state?rev=0");
+  await new Promise((r) => setTimeout(r, 30));
+  await api("/glasses/say", { text: "what's next" });
   await settled(api);
-  assert.match(prompt, /2\. \[ \] Eggs\nHighlighted: Eggs/);
+  assert.match(prompt, /home screen is up.*Board prep/);
+  await api("/glasses/screen", LIST, "agent");
+  await api("/glasses/say", { text: "mark the second one done" });
+  await settled(api);
+  assert.match(prompt, /On the main screen right now, a list screen:\nToday\n1\. \[ \] Milk\n2\. \[ \] Eggs/);
 });
 
-test("a tap ticks at once, and unticks if saving fails", async () => {
-  let release;
-  const api = await hub(() => new Promise((_, fail) => (release = () => fail(new Error("x")))));
-  await api("/glasses/screen", LIST, "agent");
-  const { screen } = (await api("/glasses/state?rev=0")).data;
-  assert.equal((await api("/glasses/select", { screenId: screen.id, itemId: "a" })).status, 202);
-  assert.equal((await api("/glasses/state?rev=0")).data.screen.items[0].done, true);
-  release();
-  const s = await settled(api);
-  assert.equal(s.screen.items[0].done, false);
-  assert.equal(s.note, "Couldn't save that.");
-  assert.equal((await api("/glasses/select", { screenId: "old", itemId: "a" })).status, 409);
+test("what they said and what the agent is doing show while it works", async () => {
+  let finish;
+  const api = await hub((_p, _api, onTool) => (onTool("mcp__claude_ai_Superhuman_Mail__list_calendar_events"), new Promise((ok) => (finish = ok))));
+  await api("/glasses/say", { text: "am I free at three" });
+  await new Promise((r) => setTimeout(r, 30));
+  const { data } = await api("/glasses/state?rev=0");
+  assert.deepEqual([data.heard, data.doing, data.thinking], ["am I free at three", "Checking your calendar", true]);
+  finish("Yes.");
+  assert.equal((await settled(api)).note, "Yes.");
+});
+
+test("simple phrases are handled without the agent", async () => {
+  let asked = 0;
+  const api = await hub(async () => (asked++, "ok"));
+  const items = Array.from({ length: 14 }, (_, i) => ({ id: `${i}`, text: `Item ${i + 1}`, done: false }));
+  await api("/glasses/screen", { title: "Long", items }, "agent");
+  const after = async (text) => (await api("/glasses/say", { text }), (await api("/glasses/state?rev=0")).data);
+  assert.equal((await after("More.")).screen.page, 1);
+  assert.equal((await after("next page")).screen.page, 2);
+  assert.equal((await after("more")).screen.page, 2);
+  assert.equal((await after("Go back")).screen.page, 1);
+  await api("/glasses/screen", { title: "Long", items }, "agent");
+  assert.equal((await api("/glasses/state?rev=0")).data.screen.page, 1); // an update stays on their page
+  assert.equal((await after("Keep this up.")).keep, true);
+  const before = (await api("/glasses/state?rev=0")).data.hides;
+  const hidden = await after("hide this");
+  assert.deepEqual([hidden.screen, hidden.keep, hidden.hides], [null, false, before + 1]);
+  assert.equal(asked, 0);
+  await after("more"); // nothing to page through, so it's a real request
+  assert.equal(asked, 1);
+});
+
+test("local phrases match whole sentences only", () => {
+  for (const [said, want] of [
+    ["Go home.", "home"], ["Atlas, take me home please", "home"], ["home screen", "home"], ["Hide this.", "hide"],
+    ["leave it on", "keep"], ["Stay awake", "keep"], ["show me more", "next"], ["Back.", "back"],
+    ["hide the finished ones", null], ["when do I get home", null], ["show me more restaurants", null], ["keep this up to date", null],
+  ]) assert.equal(localCommand(said), want, said);
 });
 
 test("a waiting poll wakes when the screen changes", async () => {
   const api = await hub(async () => "ok");
+  await api("/glasses/state?rev=0");
+  await new Promise((r) => setTimeout(r, 30)); // the first calendar load wakes polls too
   const { rev } = (await api("/glasses/state?rev=0")).data;
   const waiting = api(`/glasses/state?rev=${rev}`);
   await new Promise((r) => setTimeout(r, 30));
@@ -102,30 +140,147 @@ test("a short reply keeps the list up; a long one replaces it", async () => {
   assert.equal(s.screen.title, "Today");
   assert.equal(s.note, reply);
   reply = "x".repeat(120);
-  await api("/glasses/say", { text: "tell me more" });
+  await api("/glasses/say", { text: "tell me about it" });
   s = await settled(api);
   assert.equal(s.screen.body, reply);
 });
 
-test("bad screens are refused", () => {
-  assert.throws(() => normalizeScreen({ title: "x" }), /items or a body/);
+test("the agent can go home and nudge, the phone can't", async () => {
+  const api = await hub(async () => "ok");
+  await api("/glasses/screen", LIST, "agent");
+  assert.equal((await api("/glasses/home", {}, "phone")).status, 401);
+  assert.equal((await api("/glasses/home", {}, "agent")).status, 200);
+  await api("/glasses/nudge", { text: "Auth agent needs an answer" }, "agent");
+  const { data } = await api("/glasses/state?rev=0");
+  assert.equal(data.screen, null);
+  assert.equal(data.nudge.text, "Auth agent needs an answer");
+});
+
+test("bad screens are refused with a reason", () => {
+  assert.throws(() => normalizeScreen({ title: "x" }), /body is required/);
   assert.throws(() => normalizeScreen({ items: [{ id: 1, text: "a" }, { id: 1, text: "b" }] }), /duplicate/);
+  assert.throws(() => normalizeScreen({ kind: "constructor" }), /unknown kind/);
+  assert.throws(() => normalizeScreen({ kind: "chart", points: [{ label: "a", value: "9" }] }), /needs a number/);
+  assert.throws(() => normalizeScreen({ kind: "agenda", events: [{ title: "x", start: "soon" }] }), /can't read the time/);
   assert.equal(screenToText(normalizeScreen({ title: "T", body: "B" })), "T\nB");
 });
 
-test("list view scrolls with the cursor and keeps the highlight on its item", () => {
-  const screen = { title: "T", body: "", items: Array.from({ length: 20 }, (_, i) => ({ id: String(i), text: `Item ${i}` })) };
-  const lines = render({ screen }, 15).body.split("\n");
-  assert.equal(lines.length, VISIBLE);
-  assert.equal(lines.filter((l) => l.startsWith("> ")).join(), "> 16. Item 15");
-  assert.match(render({ screen }, 19).body, /> 20\. Item 19$/);
-  assert.equal(carryCursor(screen, { items: screen.items.slice(5) }, 15), 10);
-  assert.equal(carryCursor(screen, { items: [] }, 15), 0);
-  assert.equal(moveCursor(0, -1, 3), 0);
+test("an updated screen keeps its settings; a different one doesn't", () => {
+  const first = normalizeScreen({ ...LIST, ongoing: true, stay: 60 });
+  const update = normalizeScreen(LIST, first);
+  assert.deepEqual([update.ongoing, update.stay], [true, 60]);
+  assert.equal(normalizeScreen({ ...LIST, ongoing: false }, first).ongoing, false);
+  assert.equal(normalizeScreen({ ...LIST, title: "Other" }, first).ongoing, false);
+});
+
+const MIN = 60_000;
+test("look up: recent screen, then home, unless it's still in use", () => {
+  const now = Date.now();
+  const at = (screen, asleepFor, unusedFor = asleepFor, keep = false) =>
+    recall({ screen, keep, sleptAt: now - asleepFor * MIN, usedAt: now - unusedFor * MIN, now });
+  const chart = { kind: "chart" };
+  const list = { kind: "list", ongoing: true, items: [{ done: true }, { done: false }] };
+  assert.equal(at(null, 1), "home");
+  assert.equal(at(chart, 4), "screen");
+  assert.equal(at(chart, 6), "home");
+  assert.equal(at(chart, 600, 600, true), "screen");
+  assert.equal(at(list, 90), "screen");
+  assert.equal(at(list, 1, 121), "home");
+  assert.equal(at({ ...list, items: [{ done: true }] }, 6), "home");
+  assert.equal(at({ kind: "timer", endsAt: now + MIN }, 300), "screen");
+  assert.equal(at({ kind: "timer", endsAt: now - MIN }, 300), "screen");
+  assert.equal(at({ kind: "timer", endsAt: now - 6 * MIN }, 300), "home");
+});
+
+test("lists and long text page, and numbers carry on", () => {
+  const items = Array.from({ length: 14 }, (_, i) => ({ id: `${i}`, text: `Item ${i + 1}`, done: i === 0 }));
+  const p = textPage({ kind: "list", title: "Shop", items, page: 1 });
+  assert.equal(p.title, "Shop   13 left   2/3");
+  assert.match(p.body, /^7\. /);
+  const words = "lorem ipsum ".repeat(60).trim();
+  const text = { kind: "text", title: "", body: words };
+  const all = Array.from({ length: pageCount(text) }, (_, page) => textPage({ ...text, page }).body);
+  assert.equal(all.join(" "), words);
+});
+
+const day = new Date(2026, 11, 23).getTime();
+const at = (h) => day + h * 60 * MIN;
+const ev = (h, len, title = "Mtg") => ({ title, start: at(h), end: at(h + len) });
+
+test("home counts down to the next meeting, then through it, then shows the time", () => {
+  const home = { events: [ev(10, 1, "Design"), ev(15, 0.5, "Board")], tasks: 3 };
+  const pick = ({ hero, label, time }) => [hero, label, time];
+  assert.deepEqual(pick(homeView(home, at(9.6))), ["24 min", "Design", "9:36"]);
+  assert.deepEqual(pick(homeView(home, at(10.7))), ["18 min", "left in Design", "10:42"]);
+  assert.deepEqual(pick(homeView(home, at(11.5))), ["3h 30m", "Board", "11:30"]);
+  assert.deepEqual(pick(homeView(home, at(17))), ["5:00", "Nothing else today", ""]);
+  assert.equal(homeView({ events: [], error: true }, at(9)).label, "Calendar unavailable");
+  assert.equal(homeView(null, at(9)).hero, "9:00");
+});
+
+test("day line drops crowded times, never blocks, and grows for early or late meetings", () => {
+  const packed = dayLine([ev(10, 0.5), ev(10.5, 0.25), ev(11, 1), ev(17, 0.5)], at(9.5), 544);
+  assert.deepEqual(packed.blocks.map((b) => b.label), ["10:00", "", "11:00", "5:00"]);
+  assert.deepEqual(packed.blocks.map((b) => b.tone), [2, 1, 1, 1]);
+  const late = dayLine([ev(7, 1), ev(20, 1)], at(6), 544);
+  assert.equal(late.now, null);
+  assert.ok(late.blocks.every((b) => b.x >= 0 && b.x + b.w <= 544));
+});
+
+test("agenda pages start at what's next", () => {
+  const events = Array.from({ length: 10 }, (_, i) => ev(9 + i, 0.5, `M${i}`));
+  const rows = (page, now) => agendaPage({ kind: "agenda", events, page }, now).rows.map((e) => e.title);
+  assert.deepEqual(rows(0, at(11.1)), ["M2", "M3", "M4", "M5"]);
+  assert.deepEqual(rows(1, at(11.1)), ["M6", "M7", "M8", "M9"]);
+  assert.deepEqual(rows(0, at(23)), ["M6", "M7", "M8", "M9"]);
+});
+
+test("another day's agenda isn't drawn as finished", () => {
+  const events = [ev(33, 1), ev(39, 1)]; // tomorrow
+  const line = dayLine(events, at(22), 544, events[0].start);
+  assert.deepEqual(line.blocks.map((b) => [b.label, b.tone]), [["9:00", 2], ["3:00", 1]]);
+  assert.equal(line.now, null);
+});
+
+test("times read naturally", () => {
+  assert.deepEqual([span(0), span(MIN), span(60 * MIN), span(61 * MIN)], ["Now", "1 min", "1h", "1h 1m"]);
+  assert.deepEqual([countdown(65_000, 0), countdown(3_605_000, 0), countdown(0, 9)], ["1:05", "1:00:05", "0:00"]);
+});
+
+test("tasks left are today's open top-level checkboxes", () => {
+  const md = "### 2026-12-22\n- [ ] old\n### 2026-12-23\n- [ ] a\n  - [ ] sub\n- [x] b\n- [ ] c\n### 2026-12-24\n- [ ] d\n";
+  assert.equal(countTasks(md, "2026-12-23"), 2);
+  assert.equal(countTasks("", "2026-12-23"), 0);
+});
+
+test("calendar: no all-day or declined events, and duplicates merge", () => {
+  const e = (title, more) => ({ title, start: "2026-12-23T10:00:00-05:00", end: "2026-12-23T11:00:00-05:00", ...more });
+  assert.deepEqual(tidyEvents([e("A"), e("A"), e("B", { my_status: "declined" }), e("C", { is_all_day: true })]).map((x) => x.title), ["A"]);
+});
+
+test("look: a held lift counts once, a jolt or slow drift doesn't", () => {
+  const look = createLook();
+  const g = (deg, t) => Boolean(look(0, Math.sin((deg * Math.PI) / 180), Math.cos((deg * Math.PI) / 180), t));
+  let t = 0;
+  const feedLook = (degs) => degs.map((d) => g(d, (t += 300)));
+  assert.ok(feedLook([0, 0, 1, 25, 0, 0]).every((v) => !v));
+  assert.equal(feedLook([22, 23, 23, 23, 23]).filter(Boolean).length, 1);
+  assert.equal(feedLook([0, 0, 24, 24]).filter(Boolean).length, 1);
+  feedLook([0]);
+  assert.ok(feedLook(Array.from({ length: 200 }, (_, i) => i / 5)).every((v) => !v));
+});
+
+test("the strip's mark appears only when there's something to say", () => {
+  assert.deepEqual(strip({}), { mark: " ", words: " " });
+  assert.equal(strip({ nudge: { text: "Hi" } }).words, "Hi");
+  assert.equal(strip({ thinking: true, heard: "add milk", doing: "Saving that" }).words, '"add milk"\nSaving that');
+  assert.equal(doingLabel("mcp__imsg__send_message"), "Sending a text");
+  assert.equal(doingLabel("SomethingNew"), "Working on it");
 });
 
 test("the last reply stays visible while listening", () => {
-  assert.equal(render({ screen: null, note: "Added.", listening: true }, 0).foot, "Added.\nListening...");
+  assert.equal(strip({ note: "Added.", listening: true }).words, "Added.");
+  assert.equal(strip({ listening: true }).words, "Listening");
 });
 
 test("wav header matches the audio", () => {

@@ -6,7 +6,11 @@
 <title>Atlas</title>
 <style>
   body { font: 17px/1.4 -apple-system, system-ui, sans-serif; margin: 0; padding: 20px; background: #111; color: #eee; }
-  pre { font: inherit; white-space: pre-wrap; min-height: 9em; padding: 16px; background: #1c1c1c; border-radius: 12px; }
+  #lens { min-height: 9em; padding: 16px; margin-bottom: 16px; background: #000; color: #7dffa8; border-radius: 12px; white-space: pre-wrap; }
+  #lens canvas { display: none; width: 100%; filter: sepia(1) hue-rotate(70deg) saturate(4); }
+  #lens[data-page="picture"] canvas { display: block; }
+  #lens[data-page="blank"]::before { content: "Asleep. Look up to wake."; color: #777; }
+  #title, #words { opacity: .75; }
   form { display: flex; gap: 8px; }
   input, button { font: inherit; padding: 12px; border: 0; border-radius: 10px; }
   input { flex: 1; min-width: 0; background: #2a2a2a; color: inherit; }
@@ -15,7 +19,7 @@
 <script type="importmap">{ "imports": { "@evenrealities/even_hub_sdk": "./sdk.js" } }</script>
 </head>
 <body>
-<pre id="mirror">Connecting...</pre>
+<div id="lens"><div id="title"></div><div id="body"></div><div id="words"></div></div>
 <form id="say">
   <input id="text" placeholder="Ask Atlas" aria-label="Ask Atlas" autocomplete="off">
   <button>Send</button>

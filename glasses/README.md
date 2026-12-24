@@ -10,10 +10,20 @@ Served by the daemon (`daemon/glasses.js`) on `127.0.0.1:8790`. No build step.
 **"Hey Even"**: enter the URL and token as a Custom Agent in the Even app.
 
 **Lens app**: `npx @evenrealities/evenhub-cli qr --url "<app address>"`, then Scan QR
-in the Even Hub tab. Swipe moves, tap selects, double-tap goes back or exits.
+in the Even Hub tab. It's voice only: tap or hold to talk, double-tap to stop or exit.
 QR installs stop when the phone locks; a Beta build is the next step for all-day use.
 
-**Conversation**: hold briefly (or tap when there's no list) and talk. It sends when you
+**Home** shows time to the next meeting, today's timeline and tasks left. Meetings come
+straight from Superhuman (`igloo superhuman` to sign in; no Claude involved). For tasks, set
+`tasksDir` in `.claude/glasses.json` to a folder of `YYYY-MM.md` files with `### YYYY-MM-DD` headings.
+
+**Sleep**: each screen stays lit for a time the agent picks, then the lens goes blank.
+Looking up brings back the last screen for 5 minutes, or until it's finished if the agent
+marked it `ongoing`; after that, home.
+
+**Handled without the agent**: "go home", "hide this", "keep this up", "more", "back".
+
+**Conversation**: tap or hold briefly and talk. It sends when you
 pause, answers, then listens again for 10 seconds. Quiet, "that's all" or a double-tap ends it.
 
 **Voice inside the app** needs whisper.cpp and a model:

@@ -1,23 +1,29 @@
 import { waitForEvenAppBridge, OsEventTypeList as Ev } from "@evenrealities/even_hub_sdk";
-import { render, moveCursor, carryCursor } from "./view.js";
+import { recall, textPage, strip, DEFAULT_STAY_S } from "./view.js";
+import { tiles, mirror, TILES, W, H } from "./draw.js";
 import { createEars } from "./ears.js";
+import { createLook } from "./look.js";
 
 const token = new URLSearchParams(location.search).get("t") || "";
 const MAX_TALK_MS = 30_000;
+const FORGET_NOTE_MS = 5 * 60_000;
+const $ = (id) => document.getElementById(id);
 
-const view = { screen: null, note: "", thinking: false, listening: false, offline: false };
-let cursor = 0;
+// What the Mac last told us, plus what only this app knows
+const hub = { screen: null, keep: false, note: "", noteId: 0, heard: "", doing: "", nudge: null, home: null, thinking: false, done: 0, hides: 0 };
+const local = { listening: false, offline: false, problem: "", hiddenNote: 0, seenNudge: null, picture: null };
 let bridge = null;
 
 // ── Hub ─────────────────────────────────────────────────────────────────────
 
-async function call(path, { body, headers = {}, method = "POST", timeout = 35_000 } = {}) {
+async function call(path, { body, headers = {}, method = "POST", timeout = 35_000, raw = false } = {}) {
   const res = await fetch(path, {
     method,
     body,
     headers: { authorization: `Bearer ${token}`, ...headers },
     signal: AbortSignal.timeout(timeout),
   });
+  if (res.ok && raw) return res.blob();
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
   return data;
@@ -28,80 +34,232 @@ async function sync() {
   for (;;) {
     try {
       const s = await call(`/glasses/state?rev=${rev}`, { method: "GET" });
+      if (s.screen?.kind === "html" && s.screen.id !== hub.screen?.id) {
+        local.picture = await createImageBitmap(await call(`/glasses/picture?id=${s.screen.id}`, { method: "GET", raw: true })).catch(() => null);
+      }
+      const first = !rev;
       rev = s.rev;
-      cursor = carryCursor(view.screen, s.screen, cursor);
-      Object.assign(view, { screen: s.screen, note: s.note, thinking: s.thinking, offline: false });
-      doneTurn = s.done;
-      draw();
+      local.offline = false;
+      take(s, first);
       listenAgain();
     } catch (e) {
-      view.offline = true;
-      if (e.status === 401) view.screen = { title: "Not paired", body: "Wrong or missing token.", items: [] };
+      local.offline = true;
+      if (e.status === 401) local.problem = "Not paired: wrong or missing token";
       draw();
       await new Promise((r) => setTimeout(r, 2000));
     }
   }
 }
 
+/** Apply a new state from the Mac, waking the lens if there's something new to see. */
+function take(s, first) {
+  const old = { ...hub };
+  Object.assign(hub, s);
+  const now = Date.now();
+  if (first) {
+    usedAt = now - (s.screenAge || 0);
+    sleptAt = s.screen ? usedAt + stayMs(s.screen) : 0;
+    showing = recall({ ...s, usedAt, sleptAt, now });
+    local.hiddenNote = s.noteId;
+    return wake();
+  }
+  if (s.hides !== old.hides) {
+    showing = "home";
+    local.hiddenNote = s.noteId;
+    return sleep();
+  }
+  if (s.thinking || s.noteId !== old.noteId) usedAt = now;
+  if (s.noteId !== old.noteId) local.problem = "";
+  if (s.screen?.id !== old.screen?.id) {
+    showing = s.screen ? "screen" : "home";
+    usedAt = now;
+    return wake();
+  }
+  const news =
+    s.noteId !== old.noteId || (s.nudge && s.nudge.id !== old.nudge?.id) || s.keep !== old.keep ||
+    s.screen?.page !== old.screen?.page || (s.thinking && !old.thinking);
+  news ? wake() : draw();
+}
+
 async function send(path, opts) {
   try {
     return await call(path, opts);
   } catch (e) {
-    view.note = e.status ? e.message : "Couldn't reach the Mac";
-    draw();
+    local.problem = e.status ? e.message : "Couldn't reach the Mac";
+    wake();
   }
 }
 
 const post = (path, body) =>
-  send(path, { body: JSON.stringify(body), headers: { "content-type": "application/json" } });
+  send(path, { body: JSON.stringify(body), headers: { "content-type": "application/json", "x-showing": showing } });
+
+// ── Awake or asleep ─────────────────────────────────────────────────────────
+//
+// Asleep, the app stays open behind a blank lens. A head lift, a touch or
+// something new from the Mac wakes it.
+
+let showing = "home"; // or "screen", the agent's
+let asleep = false;
+let awakeUntil = 0;
+let sleptAt = 0;
+let usedAt = 0; // last time they talked or the screen changed
+let glanced = false; // woken by a look, so what's up has been seen
+
+const stayMs = (screen) => (screen?.stay ?? DEFAULT_STAY_S) * 1000;
+const busy = () => talking || local.listening || hub.thinking;
+
+function wake(looked = false) {
+  const now = Date.now();
+  if (asleep) {
+    showing = recall({ ...hub, usedAt, sleptAt, now });
+    if (now - sleptAt > FORGET_NOTE_MS && hub.noteId === noteAtSleep) local.hiddenNote = hub.noteId;
+  }
+  glanced = looked;
+  asleep = false;
+  awakeUntil = now + (showing === "screen" ? stayMs(hub.screen) : DEFAULT_STAY_S * 1000);
+  draw();
+}
+
+let noteAtSleep = 0;
+function sleep() {
+  if (glanced && hub.nudge) local.seenNudge = hub.nudge.id;
+  noteAtSleep = hub.noteId;
+  local.problem = "";
+  asleep = true;
+  awakeUntil = 0;
+  sleptAt = Date.now();
+  draw();
+}
+
+let lastTick = Date.now();
+function tick() {
+  const now = Date.now();
+  const timer = hub.screen?.kind === "timer" && hub.screen;
+  if (timer && lastTick < timer.endsAt && now >= timer.endsAt) {
+    showing = "screen";
+    asleep = false;
+    wake();
+  }
+  const newMinute = Math.floor(now / 60_000) !== Math.floor(lastTick / 60_000);
+  lastTick = now;
+  if (asleep) return;
+  if (busy()) awakeUntil = Math.max(awakeUntil, now + 10_000);
+  if (now > awakeUntil && !hub.keep) return sleep();
+  if (newMinute || hub.thinking || (timer && showing === "screen" && now < timer.endsAt + 1000)) draw();
+}
 
 // ── Lens ────────────────────────────────────────────────────────────────────
 
-const box = (containerID, containerName, yPosition, height, textColor, isEventCapture) => ({
-  xPosition: 0, yPosition, width: 576, height, containerID, containerName, textColor, isEventCapture, paddingLength: 2,
+const box = (containerID, containerName, [xPosition, yPosition, width, height], textColor, isEventCapture = 0) => ({
+  containerID, containerName, xPosition, yPosition, width, height, textColor, isEventCapture, paddingLength: 2,
 });
-const BOXES = {
-  head: box(1, "head", 0, 34, 2, 0),
-  body: box(2, "body", 34, 168, 4, 1),
-  foot: box(3, "foot", 202, 86, 2, 0),
+const MARK = box(3, "mark", [12, 230, 34, 58], 4);
+const WORDS = box(4, "words", [48, 230, 528, 58], 3);
+const PAGES = {
+  blank: { texts: [box(9, "blank", [0, 0, 576, 288], 4, 1)], images: [] },
+  text: { texts: [box(1, "title", [14, 0, 562, 34], 2), box(2, "body", [14, 44, 562, 184], 4, 1), MARK, WORDS], images: [] },
+  picture: {
+    texts: [MARK, { ...WORDS, isEventCapture: 1 }],
+    images: TILES.map(([xPosition, yPosition], i) => ({
+      containerID: 5 + i, containerName: `tile${i}`, xPosition, yPosition, width: W / 2, height: H / 2,
+    })),
+  },
 };
 
 const LENS_TIMEOUT_MS = 4000;
-let shown = {};
+let shown = { page: "blank", texts: {}, tiles: [] };
 let drawing = false;
 let dirty = false;
 let retry = null;
 
+async function wanted() {
+  if (asleep) return { page: "blank", texts: { blank: " " }, tiles: [] };
+  const now = Date.now();
+  const s = strip({
+    note: local.problem || (hub.noteId !== local.hiddenNote && hub.note) || "",
+    // Until the Mac has the new words, heard and doing are still the last turn's
+    ...(hub.thinking ? { heard: hub.heard, doing: hub.doing } : {}),
+    thinking: hub.thinking || waitingForWords,
+    nudge: hub.nudge?.id !== local.seenNudge ? hub.nudge : null,
+    listening: local.listening, offline: local.offline,
+  }, Math.floor(now / 1000));
+  const texts = { mark: s.mark, words: s.words };
+  if (showing === "screen" && hub.screen && ["text", "list"].includes(hub.screen.kind)) {
+    return { page: "text", texts: { ...textPage(hub.screen), ...texts }, tiles: [] };
+  }
+  const view = { showing: hub.screen ? showing : "home", screen: hub.screen, home: hub.home, picture: local.picture };
+  return { page: "picture", texts, tiles: await tiles(view, now) };
+}
+
+/** One lens call; false if it failed or went quiet. Without the timeout, one lost Bluetooth reply would freeze the lens for good. */
+const tell = (promise) =>
+  Promise.race([promise, new Promise((r) => setTimeout(r, LENS_TIMEOUT_MS, false))]).catch(() => false);
+
 /** Send only what changed, one update at a time; bursts collapse to the latest state. */
 async function draw() {
-  const next = render(view, cursor);
-  document.getElementById("mirror").textContent = `${next.head}\n\n${next.body}\n\n${next.foot}`;
   dirty = true;
-  if (!bridge || drawing) return;
+  if (drawing) return;
   drawing = true;
+  let ok = true;
   try {
-    while (dirty) {
+    while (dirty && ok) {
       dirty = false;
-      const want = render(view, cursor);
-      for (const name of Object.keys(BOXES)) {
-        if (shown[name] === want[name]) continue;
-        const { containerID, containerName } = BOXES[name];
-        // Without the timeout, one lost Bluetooth reply would freeze the lens for good
-        const sent = await Promise.race([
-          bridge.textContainerUpgrade({ containerID, containerName, content: want[name] }),
-          new Promise((r) => setTimeout(r, LENS_TIMEOUT_MS, false)),
-        ]).catch(() => false);
-        shown[name] = sent ? want[name] : null;
-        if (!sent) {
-          console.warn(`lens update failed: ${name}`);
-          clearTimeout(retry);
-          retry = setTimeout(draw, 1000);
-        }
-      }
+      const want = await wanted();
+      showOnPhone(want);
+      if (bridge) ok = await push(want);
     }
+  } catch (e) {
+    console.error(`draw: ${e.message}`);
+    ok = false;
   } finally {
     drawing = false;
   }
+  if (!ok) {
+    clearTimeout(retry);
+    retry = setTimeout(draw, 1000);
+  }
+}
+
+async function push(want) {
+  const page = PAGES[want.page];
+  if (shown.page !== want.page) {
+    const ok = await tell(bridge.rebuildPageContainer({
+      containerTotalNum: page.texts.length + page.images.length,
+      textObject: page.texts.map((t) => ({ ...t, content: want.texts[t.containerName] })),
+      imageObject: page.images,
+    }));
+    // Unknown state after a failure: rebuild again next time
+    shown = ok ? { page: want.page, texts: { ...want.texts }, tiles: [] } : { page: "", texts: {}, tiles: [] };
+    if (!ok) return false;
+  }
+  for (const { containerID, containerName } of page.texts) {
+    const content = want.texts[containerName];
+    if (shown.texts[containerName] === content) continue;
+    if (!(await tell(bridge.textContainerUpgrade({ containerID, containerName, content })))) {
+      shown.texts[containerName] = null;
+      return false;
+    }
+    shown.texts[containerName] = content;
+  }
+  for (const [i, { containerID, containerName }] of page.images.entries()) {
+    if (shown.tiles[i] === want.tiles[i].key) continue;
+    if (dirty) return true; // something newer is waiting; words go first
+    const result = await tell(bridge.updateImageRawData({ containerID, containerName, imageData: want.tiles[i].png }));
+    if (result !== "success") {
+      console.warn(`tile ${i}: ${result}`);
+      shown.tiles[i] = null;
+      return false;
+    }
+    shown.tiles[i] = want.tiles[i].key;
+  }
+  return true;
+}
+
+function showOnPhone({ page, texts }) {
+  $("lens").dataset.page = page;
+  $("title").textContent = texts.title ?? "";
+  $("body").textContent = texts.body ?? "";
+  $("words").textContent = `${texts.mark ?? ""} ${texts.words ?? ""}`.trim();
 }
 
 // ── Talking ─────────────────────────────────────────────────────────────────
@@ -109,22 +267,24 @@ async function draw() {
 //
 // A conversation is: listen, send, wait for the answer, listen again. It ends
 // after a stretch of quiet, a goodbye, or a double-tap. The mic is only on
-// while the lens says "Listening...".
+// while the lens shows the listening mark.
 
 const MAX_MISSES = 2;
 let ears = null; // non-null while the mic is on
 let talkTimer = null;
 let talking = false; // in a conversation
 let waitingFor = 0; // turn whose answer reopens the mic
-let doneTurn = 0;
+let waitingForWords = false; // sent the audio, not yet told what was said
 let misses = 0;
 
 async function listen() {
   if (ears) return;
   const mine = (ears = createEars());
   waitingFor = 0;
-  view.listening = true;
-  draw();
+  local.listening = true;
+  local.problem = "";
+  usedAt = Date.now();
+  wake();
   // Wall clock as well as audio time, in case the mic goes silent on us
   talkTimer = setTimeout(() => finishUtterance(), MAX_TALK_MS);
   const ok = await bridge.audioControl(true).catch(() => false);
@@ -134,7 +294,7 @@ async function listen() {
 async function micOff() {
   clearTimeout(talkTimer);
   ears = null;
-  view.listening = false;
+  local.listening = false;
   await bridge.audioControl(false).catch(() => {});
 }
 
@@ -147,9 +307,10 @@ function startConversation() {
 function endConversation(problem = "") {
   talking = false;
   waitingFor = 0;
-  if (problem) view.note = problem; // otherwise the last reply stays up, as it does on the Mac
+  waitingForWords = false;
+  if (problem) local.problem = problem; // otherwise the last reply stays up
   const off = ears ? micOff() : null;
-  draw();
+  if (!asleep) wake();
   return off;
 }
 
@@ -157,7 +318,7 @@ async function finishUtterance() {
   if (!ears) return;
   if (!ears.heardSpeech()) return endConversation();
   const audio = new Blob(ears.audio());
-  view.thinking = true;
+  waitingForWords = true;
   const off = micOff();
   draw();
   await off;
@@ -166,28 +327,28 @@ async function finishUtterance() {
       body: audio,
       headers: {
         "content-type": "application/octet-stream",
-        "x-selected": encodeURIComponent(view.screen?.items[cursor]?.id ?? ""),
+        "x-showing": showing,
       },
     });
     misses = 0;
-    if (heard.end) {
-      view.thinking = false;
-      return endConversation();
-    }
+    waitingForWords = false;
+    if (heard.end) return endConversation();
     if (talking && !ears) waitingFor = heard.turn;
     listenAgain(); // the answer may already be in
   } catch (e) {
-    view.thinking = false;
+    waitingForWords = false;
     if (e.status === 422 && talking && ++misses < MAX_MISSES) return listen();
     endConversation(e.status ? e.message : "Couldn't reach the Mac");
   }
 }
 
 function listenAgain() {
-  if (talking && !ears && waitingFor && doneTurn >= waitingFor) listen();
+  if (talking && !ears && waitingFor && hub.done >= waitingFor) listen();
 }
 
 // ── Input ───────────────────────────────────────────────────────────────────
+
+const look = createLook();
 
 function onEvent(event) {
   if (event.audioEvent) {
@@ -198,55 +359,60 @@ function onEvent(event) {
   }
   const input = event.sysEvent ?? event.textEvent;
   if (!input) return;
-  const items = view.screen?.items ?? [];
   // The host drops zero-valued fields, so a click can arrive with no eventType
   switch (input.eventType ?? Ev.CLICK_EVENT) {
-    case Ev.SCROLL_TOP_EVENT:
-      cursor = moveCursor(cursor, -1, items.length);
-      return draw();
-    case Ev.SCROLL_BOTTOM_EVENT:
-      cursor = moveCursor(cursor, 1, items.length);
-      return draw();
+    case Ev.IMU_DATA_REPORT: {
+      const { x = 0, y = 0, z = 0 } = input.imuData ?? {};
+      const lifted = look(x, y, z);
+      if (!lifted) return;
+      // Axes are undocumented; the numbers let us tune this from real use
+      if (asleep) call("/glasses/look", { body: JSON.stringify(lifted) }).catch(() => {});
+      return wake(true);
+    }
+    case Ev.CLICK_EVENT:
+      if (ears) return finishUtterance();
+      return startConversation();
     case Ev.LONG_PRESS_EVENT:
       return startConversation();
     case Ev.LONG_PRESS_RELEASE_EVENT:
       // Talked while holding: send now. Just held briefly: keep listening hands-free.
       return ears?.heardSpeech() ? finishUtterance() : undefined;
-    case Ev.CLICK_EVENT:
-      if (ears) return finishUtterance();
-      if (items[cursor]) return post("/glasses/select", { screenId: view.screen.id, itemId: items[cursor].id });
-      return startConversation();
     case Ev.DOUBLE_CLICK_EVENT:
       if (talking) return endConversation();
       return bridge.shutDownPageContainer(1);
-    case Ev.FOREGROUND_EXIT_EVENT:
+    case Ev.FOREGROUND_EXIT_EVENT: // the glasses' own menu closed; we're still up
+      return watchHead();
     case Ev.ABNORMAL_EXIT_EVENT:
     case Ev.SYSTEM_EXIT_EVENT:
       return endConversation(); // never leave the mic on behind another screen
   }
 }
 
+const watchHead = () => bridge.imuControl(true, 300).catch(() => false);
+
 // ── Start ───────────────────────────────────────────────────────────────────
 
-document.getElementById("say").addEventListener("submit", (e) => {
+$("lens").prepend(mirror());
+$("say").addEventListener("submit", (e) => {
   e.preventDefault();
-  const field = document.getElementById("text");
-  const text = field.value.trim();
+  const text = $("text").value.trim();
   if (!text) return;
-  field.value = "";
-  post("/glasses/say", { text, selected: view.screen?.items[cursor]?.id });
+  $("text").value = "";
+  post("/glasses/say", { text });
 });
 
 sync(); // the phone page works even before the glasses connect
+setInterval(tick, 1000);
 
 const b = await waitForEvenAppBridge();
-const first = render(view, cursor);
+// The first page can't hold pictures, so start blank and let draw() build the real one
 const result = await b.createStartUpPageContainer({
-  containerTotalNum: 3,
-  textObject: Object.entries(BOXES).map(([name, props]) => ({ ...props, content: first[name] })),
+  containerTotalNum: 1,
+  textObject: PAGES.blank.texts.map((t) => ({ ...t, content: " " })),
 });
 if (result !== 0) console.error(`lens page was not created: ${result}`);
-shown = first;
+shown = { page: "blank", texts: { blank: " " }, tiles: [] };
 bridge = b;
 b.onEvenHubEvent(onEvent);
+watchHead();
 draw();

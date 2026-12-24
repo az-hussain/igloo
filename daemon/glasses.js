@@ -3,13 +3,14 @@
  *
  * One HTTP server, two ways in, one piece of state:
  *   - "Hey Even":  OpenAI-style /v1/chat/completions (Even's Custom Agent)
- *   - Glasses app: /app/ (static), plus state/say/audio/select under /glasses/
+ *   - Glasses app: /app/ (static), plus state/say/audio under /glasses/
  *
- * State is the screen currently on the lens. The agent replaces it with the
- * `show` MCP tool (mcp/glasses-server.js); the app long-polls and redraws.
+ * State is the agent's screen, the conversation line and the home data. The
+ * agent changes it with the MCP tools in mcp/glasses-server.js; the app
+ * long-polls, and decides for itself when to sleep, wake and go home.
  *
  * Binds to loopback only; a tunnel exposes it. Phone routes need `token`, the
- * screen-setting route needs `agentToken`. /app/ is public and holds no secrets.
+ * agent routes need `agentToken`. /app/ is public and holds no secrets.
  */
 
 import { createServer } from "node:http";
@@ -18,13 +19,15 @@ import { readFileSync, writeFileSync, rmSync, mkdtempSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import crypto from "node:crypto";
+import { normalizeScreen, screenToText, renderHtml } from "./screens.js";
+import { createHome } from "./home.js";
+import { pageCount, homeView } from "../glasses/view.js";
 
 const REPLY_DEADLINE_MS = 45_000; // Even waits at least 15s; its real limit is undocumented, hang-ups are logged
 const LONG_POLL_MS = 25_000;
 const APP_ACTIVE_MS = 40_000; // app polled this recently => the lens will show late results
 const MAX_JSON = 64 * 1024;
 const MAX_AUDIO = 2 * 1024 * 1024; // ~65s of 16kHz s16le mono
-const MAX_ITEMS = 50;
 const NOTE_MAX = 110; // two footer lines on the lens
 const GOODBYE = /^(ok(ay)?|alright|no)?\s*(that'?s (all|it)( for now)?|stop( listening)?|never ?mind|(thanks|thank you)( atlas)?|(good)?bye)$/;
 const RECENT_TURN_MS = 2 * 60 * 60 * 1000;
@@ -38,32 +41,31 @@ export function loadGlassesConfig(home) {
   }
 }
 
-/** Validate an agent-supplied screen. Throws with a message the agent can act on. */
-export function normalizeScreen(raw) {
-  const title = String(raw?.title ?? "").trim().slice(0, 60);
-  const body = String(raw?.body ?? "").trim().slice(0, 900);
-  const items = raw?.items ?? [];
-  if (!Array.isArray(items)) throw new Error("items must be an array");
-  if (items.length > MAX_ITEMS) throw new Error(`at most ${MAX_ITEMS} items`);
-  if (!items.length && !body) throw new Error("a screen needs items or a body");
-  const ids = new Set();
-  const clean = items.map((it, i) => {
-    const id = String(it?.id ?? i + 1);
-    const text = String(it?.text ?? "").replace(/\s+/g, " ").trim();
-    if (!text) throw new Error(`item ${i + 1} has no text`);
-    if (ids.has(id)) throw new Error(`duplicate item id "${id}"`);
-    ids.add(id);
-    return typeof it.done === "boolean" ? { id, text, done: it.done } : { id, text };
-  });
-  return { id: crypto.randomUUID(), title, body, items: clean };
+/** Phrases simple enough to act on without the agent. */
+export function localCommand(text) {
+  const t = text.toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim()
+    .replace(/^(hey |ok |okay )?(atlas )?(please |can you )?/, "").replace(/( please| now| atlas| thanks)+$/, "");
+  if (/^((go|take me|back|go back|show) )?(to )?(the )?home( screen)?$/.test(t)) return "home";
+  if (/^(hide|close|dismiss|clear)( (this|that|it|the screen))?$|^go (to sleep|dark)$/.test(t)) return "hide";
+  if (/^(keep|leave) (this|that|it|the screen) (up|on|open)$|^stay (awake|on|up)$/.test(t)) return "keep";
+  if (/^(show )?(me )?more$|^next( page)?$/.test(t)) return "next";
+  if (/^(go )?back$|^previous( page)?$/.test(t)) return "back";
+  return null;
 }
 
-/** The same screen as plain text, for "Hey Even" answers and prompts. */
-export function screenToText(s) {
-  const lines = s.items.map(
-    (it, i) => `${i + 1}. ${it.done === undefined ? "" : it.done ? "[x] " : "[ ] "}${it.text}`
-  );
-  return [s.title, s.body, ...lines].filter(Boolean).join("\n");
+/** What to show while the agent works, from the tool it just picked up. */
+export function doingLabel(tool) {
+  const rules = [
+    [/calendar|_event|availability/i, "Checking your calendar"],
+    [/superhuman|mail/i, "Checking your email"],
+    [/imsg.*send/i, "Sending a text"],
+    [/imsg/i, "Looking at your texts"],
+    [/^mcp__glasses/, "Putting it up"],
+    [/^(Edit|Write)$/, "Saving that"],
+    [/^(Read|Grep|Glob)$/, "Checking my notes"],
+    [/^Web|chrome/i, "Looking it up"],
+  ];
+  return rules.find(([re]) => re.test(tool))?.[1] ?? "Working on it";
 }
 
 export function pcmToWav(pcm, rate = 16000) {
@@ -133,13 +135,18 @@ function bearerMatches(req, expected) {
 }
 
 /**
- * @param runTurn     (prompt) => Promise<string>  queue a turn in the glasses session
+ * @param runTurn     (prompt, onTool) => Promise<string>  queue a turn in the glasses session
  * @param textOwner   (text) => void               deliver a late answer by iMessage
  * @param recentTexts () => Promise<string>        recent 1:1 iMessages, for context
  */
-export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts, log }) {
+export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, recentTexts, log, events }) {
   // Time-based start, so an app that outlives a daemon restart never holds a matching stale rev
-  const state = { rev: Date.now(), screen: null, note: "", pending: 0, done: Date.now() };
+  const state = {
+    rev: Date.now(), done: Date.now(), pending: 0,
+    screen: null, screenAt: 0, keep: false, hides: 0,
+    note: "", noteId: Date.now(), heard: "", doing: "", nudge: null,
+  };
+  const pictures = new Map(); // screen id -> PNG, for HTML screens
   let issued = state.done; // turn ids; time-based for the same reason
   const waiters = new Set();
   const turns = []; // recent exchanges, surfaced to the owner's iMessage session
@@ -151,14 +158,56 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
     for (const wake of [...waiters]) wake();
   }
 
-  function setScreen(raw) {
-    const screen = normalizeScreen(raw);
-    bump({ screen, note: "" });
+  const home = createHome({
+    igloo, tasksDir: config.tasksDir, log, events,
+    active: () => waiters.size > 0 || Date.now() - lastPollAt < APP_ACTIVE_MS,
+    onChange: () => bump({}),
+  });
+
+  const say = (note) => bump({ note, noteId: state.noteId + 1 });
+
+  async function setScreen(raw) {
+    const screen = normalizeScreen(raw, state.screen);
+    if (screen.kind === "html") {
+      const png = await renderHtml(screen.html, config.chrome);
+      pictures.clear();
+      pictures.set(screen.id, png);
+    }
+    bump({ screen, screenAt: Date.now(), keep: raw.keep ?? (state.keep && state.screen?.title === screen.title), note: "" });
     return screen;
   }
 
-  async function ask(text, { selected = "", source, turn = ++issued }) {
-    bump({ pending: state.pending + 1, note: "" });
+  const clearScreen = () => bump({ screen: null, keep: false });
+
+  /** @returns what to tell them, or null if this one is for the agent */
+  function obey(text) {
+    const command = localCommand(text);
+    if (command === "home") return clearScreen(), say(""), "Home.";
+    if (command === "hide") return bump({ screen: null, keep: false, note: "", nudge: null, hides: state.hides + 1 }), "Hidden.";
+    if (command === "keep") return bump({ keep: true }), say("Staying up."), "Staying up.";
+    const pages = pageCount(state.screen);
+    if (!command || pages < 2) return null;
+    const page = Math.max(0, Math.min(pages - 1, (state.screen.page || 0) + (command === "next" ? 1 : -1)));
+    bump({ screen: { ...state.screen, page }, note: "" });
+    return `Page ${page + 1} of ${pages}.`;
+  }
+
+  function onTheLens(showing) {
+    const v = homeView(home.get(), Date.now());
+    const earlier = state.screen && screenToText(state.screen);
+    if (state.screen && showing !== "home") {
+      const pages = pageCount(state.screen);
+      const page = pages > 1 ? ` (they're on page ${(state.screen.page || 0) + 1} of ${pages})` : "";
+      return `On the main screen right now${page}, a ${state.screen.kind} screen:\n${earlier}`;
+    }
+    return [
+      `The home screen is up (next meeting, tasks left, today's timeline). It currently reads: ${v.hero}, ${v.label}.`,
+      earlier && `Your last screen, no longer showing:\n${earlier}`,
+    ].filter(Boolean).join("\n");
+  }
+
+  async function ask(text, { showing = "", source, turn = ++issued }) {
+    bump({ pending: state.pending + 1, note: "", heard: text, doing: "", nudge: null });
     const before = state.screen;
     try {
       const texts = await recentTexts().catch(() => "");
@@ -166,31 +215,34 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
         `Message from your user (${config.owner}) through their smart glasses (${source}):`,
         `"${text}"`,
         "",
-        before
-          ? `On the lens right now:\n${screenToText(before)}${selected ? `\nHighlighted: ${selected}` : ""}`
-          : "The lens is empty right now.",
+        onTheLens(showing),
         texts ? `\nRecent iMessages with them, for context only (already handled):\n${texts}` : "",
         "",
         "This is NOT an iMessage: do not reply with the imsg tool. The lens has two places, visible together:",
-        "- MAIN SCREEN, set with mcp__glasses__show: the thing they're looking at and working with, such as a list, tasks, an agenda or details. It stays up until you replace it.",
+        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), chart, agenda, timer, text, or html for anything else. You send the data; it's drawn for you.",
         "- REPLY LINE, your final output: you talking to them, under the main screen. It's for what you did, an answer, or a question back.",
         "They read both at once, so never say the same thing in both. If the answer is just a sentence (\"it's empty\", \"at 3pm\"), don't call show; reply. If you do call show, the reply adds to it (\"Two left.\") and doesn't describe it.",
-        "- If you change something the screen shows, make the real change first, then call show again with the full updated screen. Keep item ids stable.",
+        "- If you change something the screen shows, make the real change first, then call show again with the full updated screen. Keep the title, kind and item ids the same.",
+        "- The lens goes dark after a while and looking up wakes it. `stay` is how many seconds a screen is lit: about the time it takes to read, 20 if you leave it out.",
+        "- Set `ongoing` only if they'll look at it again while doing something (shopping, cooking, packing). It then comes back on every look up until it's finished. Leave it off for answers, charts and agendas. When they say they're done with it, call mcp__glasses__home.",
+        "- They only talk; they can't tap or scroll. Number things they might pick from.",
+        "- Lists, long text and agendas page by themselves when they say \"more\". If \"more\" reaches you, the screen had no more pages: show the next part, or more detail, whichever fits.",
+        "- Before you buy anything, message anyone else or delete something, say exactly what you're about to do in the reply line and wait for a clear yes. No answer means no.",
         "- Reply line: plain text, no markdown. Aim for under 100 characters; longer replies take over the main screen.",
         "- Speech is transcribed, so allow for misheard words. \"The second one\" refers to the numbering above.",
         "- Be quick: only read the files you need.",
       ].join("\n");
-      const reply = (await runTurn(prompt)).trim();
+      const reply = (await runTurn(prompt, (tool) => bump({ doing: doingLabel(tool) }))).trim();
       const changed = state.screen !== before && state.screen;
       turns.push({ at: Date.now(), text, reply });
       if (turns.length > 5) turns.shift();
-      // Keep what's on the lens if the answer fits in the footer
-      if (changed || source === "tap" || (before && reply.length <= NOTE_MAX)) bump({ note: reply.slice(0, NOTE_MAX) });
-      else setScreen({ title: "", body: reply || "Done." });
+      if (changed || reply.length <= NOTE_MAX) say(reply.slice(0, NOTE_MAX) || (changed ? "" : "Done."));
+      else await setScreen({ title: "", body: reply, stay: Math.min(90, 10 + reply.length / 15) });
+      home.refresh(); // the turn may have changed a meeting or a task
       return changed ? [reply, screenToText(state.screen)].filter(Boolean).join("\n\n") : reply || "Done.";
     } catch (e) {
       log(`GLASSES ERROR: ${e.message}`);
-      bump({ note: "Something went wrong. Try again." });
+      say("Something went wrong. Try again.");
       throw e;
     } finally {
       bump({ pending: state.pending - 1, done: Math.max(state.done, turn) });
@@ -229,7 +281,7 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
 
     let reply;
     try {
-      reply = await ask(text, { source: "voice, Hey Even" });
+      reply = obey(text) ?? (await ask(text, { source: "voice, Hey Even" }));
     } catch {
       reply = "Something went wrong on my end. Try again.";
     }
@@ -237,33 +289,6 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
     log(`GLASSES: answered in ${Date.now() - started}ms${answered ? " (late)" : ""}`);
     if (!answered) answer(reply);
     else if (Date.now() - lastPollAt > APP_ACTIVE_MS) textOwner(reply);
-  }
-
-  async function select(req, res) {
-    const { screenId, itemId } = JSON.parse(await readBody(req, MAX_JSON));
-    const screen = state.screen;
-    const item = screen?.id === screenId && screen.items.find((i) => i.id === itemId);
-    if (!item) return json(res, 409, { error: "screen changed" });
-    json(res, 202, { ok: true });
-
-    if (item.done === undefined) {
-      askInBackground(`Open "${item.text}"`, { selected: item.text, source: "tap" });
-      return;
-    }
-    // Show the tick at once, then have the agent make it real; undo if that fails
-    item.done = !item.done;
-    bump({});
-    try {
-      await ask(
-        `I tapped "${item.text}" to mark it ${item.done ? "done" : "not done"}. Save that. The lens already shows it.`,
-        { selected: item.text, source: "tap" }
-      );
-    } catch {
-      if (state.screen === screen) {
-        item.done = !item.done;
-        bump({ note: "Couldn't save that." });
-      }
-    }
   }
 
   async function audio(req, res) {
@@ -278,21 +303,25 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
     }
     if (!text) return json(res, 422, { error: "Didn't catch that" });
     if (GOODBYE.test(text.toLowerCase().replace(/[^a-z' ]/g, "").trim())) return json(res, 200, { text, end: true });
+    if (localCommand(text) === "hide") return obey(text), json(res, 200, { text, end: true });
     const turn = ++issued;
     json(res, 202, { text, turn });
-    askInBackground(text, {
-      turn, selected: selectedText(decodeURIComponent(req.headers["x-selected"] || "")), source: "voice" });
+    if (obey(text)) return bump({ done: Math.max(state.done, turn) });
+    askInBackground(text, { turn, showing: req.headers["x-showing"], source: "voice" });
   }
-
-  const selectedText = (id) => state.screen?.items.find((i) => i.id === String(id ?? ""))?.text || "";
 
   function poll(url, res) {
     lastPollAt = Date.now();
+    home.refreshIfStale();
     const send = () => {
       clearTimeout(timer);
       waiters.delete(send);
       lastPollAt = Date.now();
-      json(res, 200, { rev: state.rev, screen: state.screen, note: state.note, thinking: state.pending > 0, done: state.done });
+      const { rev, done, screen, keep, hides, note, noteId, heard, doing, nudge } = state;
+      json(res, 200, {
+        rev, done, keep, hides, note, noteId, heard, doing, nudge, screen,
+        screenAge: Date.now() - state.screenAt, home: home.get(), thinking: state.pending > 0,
+      });
     };
     const timer = setTimeout(send, LONG_POLL_MS);
     res.on("close", () => {
@@ -307,7 +336,9 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
     "/app/": ["glasses/index.html", "text/html; charset=utf-8"],
     "/app/app.js": ["glasses/app.js", "text/javascript; charset=utf-8"],
     "/app/view.js": ["glasses/view.js", "text/javascript; charset=utf-8"],
+    "/app/draw.js": ["glasses/draw.js", "text/javascript; charset=utf-8"],
     "/app/ears.js": ["glasses/ears.js", "text/javascript; charset=utf-8"],
+    "/app/look.js": ["glasses/look.js", "text/javascript; charset=utf-8"],
     "/app/sdk.js": [
       "daemon/node_modules/@evenrealities/even_hub_sdk/dist/index.js",
       "text/javascript; charset=utf-8",
@@ -330,11 +361,18 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
       res.writeHead(200, { "content-type": type, "cache-control": "no-store", "referrer-policy": "no-referrer" });
       return res.end(content);
     }
-    if (key === "POST /glasses/screen") {
+    if (["POST /glasses/screen", "POST /glasses/home", "POST /glasses/nudge"].includes(key)) {
       if (!bearerMatches(req, config.agentToken)) return json(res, 401, { error: "unauthorized" });
       try {
-        const screen = setScreen(JSON.parse(await readBody(req, MAX_JSON)));
-        return json(res, 200, { ok: true, items: screen.items.length });
+        const body = JSON.parse((await readBody(req, MAX_JSON)).toString() || "{}");
+        if (key.endsWith("home")) clearScreen();
+        else if (key.endsWith("screen")) await setScreen(body);
+        else {
+          const text = String(body.text ?? "").replace(/\s+/g, " ").trim().slice(0, NOTE_MAX);
+          if (!text) return json(res, 400, { error: "text is required" });
+          bump({ nudge: { id: crypto.randomUUID(), text } });
+        }
+        return json(res, 200, { ok: true, open: waiters.size > 0 || Date.now() - lastPollAt < APP_ACTIVE_MS });
       } catch (e) {
         return json(res, 400, { error: e.message });
       }
@@ -349,15 +387,24 @@ export function createGlasses({ config, codeDir, runTurn, textOwner, recentTexts
       case "GET /glasses/state":
         return poll(url, res);
       case "POST /glasses/say": {
-        const { text, selected } = JSON.parse(await readBody(req, MAX_JSON));
-        if (!String(text || "").trim()) return json(res, 400, { error: "no text" });
+        const text = String(JSON.parse(await readBody(req, MAX_JSON)).text || "").trim();
+        if (!text) return json(res, 400, { error: "no text" });
         json(res, 202, { ok: true });
-        return askInBackground(String(text).trim(), { selected: selectedText(selected), source: "typed" });
+        return obey(text) ?? askInBackground(text, { showing: req.headers["x-showing"], source: "typed" });
       }
       case "POST /glasses/audio":
         return audio(req, res);
-      case "POST /glasses/select":
-        return select(req, res);
+      case "GET /glasses/picture": {
+        const png = pictures.get(url.searchParams.get("id"));
+        if (!png) return json(res, 404, { error: "no picture" });
+        res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
+        return res.end(png);
+      }
+      case "POST /glasses/look": {
+        const seen = JSON.parse(await readBody(req, 1024));
+        log(`GLASSES LOOK: ${JSON.stringify({ swing: Number(seen.swing), rest: (seen.rest || []).map(Number), at: (seen.at || []).map(Number) })}`);
+        return json(res, 200, { ok: true });
+      }
       default:
         return json(res, 404, { error: "not found" });
     }
