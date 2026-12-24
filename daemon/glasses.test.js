@@ -10,7 +10,7 @@ import { readTasks, tidyEvents, createHome } from "./home.js";
 import { createEars } from "../glasses/ears.js";
 import { createLook } from "../glasses/look.js";
 import { createWear } from "../glasses/wear.js";
-import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown } from "../glasses/view.js";
+import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown, stepOf, confirmPage, amount, shares } from "../glasses/view.js";
 
 const open = [];
 after(() => open.forEach((s) => { s.closeAllConnections(); s.close(); }));
@@ -428,4 +428,55 @@ test("battery reports are logged, and look up can be switched by voice", async (
     ["look up the weather", null], ["look up", null], ["turn off the lights", null]]) assert.equal(localCommand(t), want, t);
   await api("/v1/chat/completions", say("turn off look up"));
   assert.equal((await api("/glasses/state?rev=0")).data.tilt, false);
+});
+
+test("steps: next and back move without the agent, and stop at the ends", async () => {
+  let asked = 0;
+  const api = await hub(async () => (asked++, "ok"));
+  const steps = ["Chop onions", "Fry them", "Add tomatoes"];
+  await api("/glasses/screen", { kind: "steps", title: "Karahi", steps }, "agent");
+  const after = async (text) => (await api("/glasses/say", { text }), (await api("/glasses/state?rev=0")).data);
+  assert.equal((await after("next step")).screen.page, 1);
+  assert.equal((await after("Next.")).screen.page, 2);
+  const end = await after("next one");
+  assert.deepEqual([end.screen.page, end.note], [2, "That was the last step."]);
+  assert.equal((await after("go back a step")).screen.page, 1);
+  assert.equal((await after("previous step")).screen.page, 0);
+  assert.equal(end.screen.ongoing, true, "comes back on every look up");
+  await api("/glasses/screen", { kind: "steps", title: "Karahi", steps: [...steps, "Serve"], step: 4 }, "agent");
+  assert.deepEqual(stepOf((await api("/glasses/state?rev=0")).data.screen), { at: 3, of: 4, now: "Serve", next: "" });
+  assert.equal(asked, 0);
+});
+
+test("confirm shows every word, over pages if need be, and refuses what's too long", () => {
+  for (const body of ["Running late.", "One two three four ".repeat(40), "Hi Sam,\n\nLine two\nLine three", "x".repeat(300)]) {
+    const s = normalizeScreen({ kind: "confirm", title: "Text to Sam", body });
+    const { pages } = confirmPage(s);
+    const seen = Array.from({ length: pages }, (_, page) => confirmPage({ ...s, page }).lines).flat().join("");
+    assert.equal(seen.replace(/\s/g, ""), body.replace(/\s/g, ""));
+    assert.ok(screenToText(s).includes(s.body));
+  }
+  assert.throws(() => normalizeScreen({ kind: "confirm", title: "x", body: "y".repeat(1501) }), /too long/);
+});
+
+test("charts, numbers and pairs are checked", () => {
+  const points = [{ label: "a", value: 1 }, { label: "b", value: 3 }];
+  const bad = (raw, why) => assert.throws(() => normalizeScreen({ title: "T", ...raw }), why);
+  bad({ kind: "chart", chart: "pie", points }, /must be one of/);
+  bad({ kind: "chart", chart: "donut", points: [{ label: "a", value: 0 }] }, /nothing to draw/);
+  bad({ kind: "chart", chart: "ranked", points: [{ label: "a", value: -1 }] }, /negative/);
+  bad({ kind: "stats", stats: [{ label: "a", value: "1" }] }, /2 to 4/);
+  bad({ kind: "goal" }, /percent/);
+  bad({ kind: "steps", steps: ["a"], step: 2 }, /step must be/);
+  bad({ kind: "pair", left: { kind: "stat", value: "1" }, right: { kind: "pair" } }, /right must be/);
+  const pair = normalizeScreen({ kind: "pair", title: "Q4", left: { kind: "goal", title: "Target", percent: 72 }, right: { kind: "chart", title: "Weekly", points, unit: "$", previous: [2, 2] } });
+  assert.equal(screenToText(pair), "Q4\nTarget\n72%\nWeekly\na $1, b $3\nbefore: $2, $2");
+});
+
+test("amounts read naturally and shares add up", () => {
+  for (const [v, unit, want] of [[48200, "$", "$48.2k"], [12.5, "h", "12.5h"], [-1200, "$", "-$1200"], [1e6, "", "1M"], [999_960, "", "1M"], [0, "%", "0%"], [0.054, "", "0.05"]]) assert.equal(amount(v, unit), want);
+  const { total, parts } = shares([1, 9, 2, 5, 3, 0, 4].map((value, i) => ({ label: `${i}`, value })), 5);
+  assert.equal(total, 24);
+  assert.deepEqual(parts.map((p) => p.value), [9, 5, 4, 3, 3]);
+  assert.equal(parts.at(-1).label, "Other");
 });

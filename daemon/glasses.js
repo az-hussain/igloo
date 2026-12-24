@@ -50,8 +50,8 @@ export function localCommand(text) {
   if (/^(keep|leave) (this|that|it|the screen) (up|on|open)$|^stay (awake|on|up)$/.test(t)) return "keep";
   const tilt = /^(?:turn |switch )?(on |off )?(?:the )?(?:tilt|head tilt|look up)(?: wake| detection)?( on| off)?$/.exec(t);
   if (tilt && Boolean(tilt[1]) !== Boolean(tilt[2])) return `tilt ${(tilt[1] || tilt[2]).trim()}`;
-  if (/^(show )?(me )?more$|^next( page)?$/.test(t)) return "next";
-  if (/^(go )?back$|^previous( page)?$/.test(t)) return "back";
+  if (/^(show )?(me )?more$|^next( page| step| one)?$/.test(t)) return "next";
+  if (/^(go )?back$|^(go )?(back|previous)( a| one)?( page| step)?$/.test(t)) return "back";
   return null;
 }
 
@@ -196,9 +196,15 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     }
     const pages = pageCount(state.screen);
     if (!command || pages < 2) return null;
-    const page = Math.max(0, Math.min(pages - 1, (state.screen.page || 0) + (command === "next" ? 1 : -1)));
+    const was = Math.min(state.screen.page || 0, pages - 1);
+    const page = Math.max(0, Math.min(pages - 1, was + (command === "next" ? 1 : -1)));
+    const steps = state.screen.kind === "steps";
+    if (steps && page === was) {
+      const words = command === "next" ? "That was the last step." : "That's the first step.";
+      return say(words), words;
+    }
     bump({ screen: { ...state.screen, page }, note: "" });
-    return `Page ${page + 1} of ${pages}.`;
+    return steps ? `Step ${page + 1} of ${pages}: ${state.screen.steps[page]}` : `Page ${page + 1} of ${pages}.`;
   }
 
   function onTheLens(showing) {
@@ -230,16 +236,16 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         texts ? `\nRecent iMessages with them, for context only (already handled):\n${texts}` : "",
         "",
         "This is NOT an iMessage: do not reply with the imsg tool. The lens has two places, visible together:",
-        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), chart, agenda, timer, text, or html for anything else. You send the data; it's drawn for you.",
+        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), stats (two to four), chart (line, bar, donut, ranked), goal (progress), pair (two of those side by side), agenda, timer, steps (instructions, one at a time), text. You send the data; it's drawn for you. Use html only when none of them can do it.",
         "- REPLY LINE, your final output: you talking to them, under the main screen. It's for what you did, an answer, or a question back.",
         "They read both at once, so never say the same thing in both. If the answer is just a sentence (\"it's empty\", \"at 3pm\"), don't call show; reply. If you do call show, the reply adds to it (\"Two left.\") and doesn't describe it.",
         "- If you change something the screen shows, make the real change first, then call show again with the full updated screen. Keep the title, kind and item ids the same.",
         "- The lens goes dark after a while and looking up wakes it. `stay` is how many seconds a screen is lit: about the time it takes to read, 20 if you leave it out.",
-        "- Set `ongoing` only if they'll look at it again while doing something (shopping, cooking, packing). It then comes back on every look up until it's finished. Leave it off for answers, charts and agendas. When they say they're done with it, call mcp__glasses__home.",
+        "- Set `ongoing` only if they'll look at it again while doing something (shopping, cooking, packing). It then comes back on every look up until it's finished. Steps have it already. Leave it off for answers, charts and agendas. When they say they're done with it, call mcp__glasses__home.",
         "- They only talk; they can't tap or scroll. Number things they might pick from.",
-        "- Lists, long text and agendas page by themselves when they say \"more\". If \"more\" reaches you, the screen had no more pages: show the next part, or more detail, whichever fits.",
+        "- Lists, steps, long text and agendas page by themselves when they say \"more\", \"next\" or \"back\". If \"more\" reaches you, the screen had no more pages: show the next part, or more detail, whichever fits.",
         config.tasksDir && `- Their tasks are lines under a "### YYYY-MM-DD" heading in ${config.tasksDir}/YYYY-MM.md, top first. Home shows only today's heading. Today's tasks go there as "- [ ] Task"; finished ones become "- [x]"; ones for a later day become an all-day event on their personal calendar.`,
-        "- Before you buy anything, message anyone else or delete something, say exactly what you're about to do in the reply line and wait for a clear yes. No answer means no.",
+        "- Before you buy anything, message anyone else or delete something, call show with kind confirm and the exact details: for a message, who it's to in the title and every word of it in the body. Then stop and wait for a clear yes in their next message. Do exactly what was shown; if anything changes, show it again and ask again. No answer means no. Once it's done or dropped, call mcp__glasses__home.",
         "- Reply line: plain text, no markdown. Aim for under 100 characters; longer replies take over the main screen.",
         "- Speech is transcribed, so allow for misheard words. \"The second one\" refers to the numbering above.",
         "- Be quick: only read the files you need.",
@@ -346,12 +352,9 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   const APP_FILES = {
     "/app/": ["glasses/index.html", "text/html; charset=utf-8"],
-    "/app/app.js": ["glasses/app.js", "text/javascript; charset=utf-8"],
-    "/app/view.js": ["glasses/view.js", "text/javascript; charset=utf-8"],
-    "/app/draw.js": ["glasses/draw.js", "text/javascript; charset=utf-8"],
-    "/app/ears.js": ["glasses/ears.js", "text/javascript; charset=utf-8"],
-    "/app/look.js": ["glasses/look.js", "text/javascript; charset=utf-8"],
-    "/app/wear.js": ["glasses/wear.js", "text/javascript; charset=utf-8"],
+    ...Object.fromEntries(["app", "view", "draw", "ink", "charts", "ears", "look", "wear"].map(
+      (f) => [`/app/${f}.js`, [`glasses/${f}.js`, "text/javascript; charset=utf-8"]]
+    )),
     "/app/sdk.js": [
       "daemon/node_modules/@evenrealities/even_hub_sdk/dist/index.js",
       "text/javascript; charset=utf-8",

@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import crypto from "node:crypto";
-import { clock, countdown } from "../glasses/view.js";
+import { amount, clock, countdown } from "../glasses/view.js";
 
 const MAX_ITEMS = 50;
 const MAX_POINTS = 40;
@@ -13,6 +13,10 @@ const MAX_STAY_S = 3600;
 const MAX_HTML = 40_000;
 const PICTURE = { width: 576, height: 228 };
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+const MAX_CONFIRM = 1500;
+const CHARTS = ["line", "bar", "donut", "ranked"];
+const HALVES = ["stat", "chart", "goal"]; // what can share the lens with another
 
 const line = (v, max) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 
@@ -54,12 +58,51 @@ const KINDS = {
     if (!(minutes > 0 && minutes <= 24 * 60)) throw new Error("minutes must be between 0 and 1440");
     return { startedAt: now, endsAt: now + minutes * 60_000 };
   },
+  stats: (r) => {
+    const stats = list(r.stats, "stats", 4).map((s, i) => ({
+      label: line(s?.label, 24), value: need(line(s?.value, 12), `value for stat ${i + 1}`), detail: line(s?.detail, 24),
+    }));
+    if (stats.length < 2) throw new Error("stats needs 2 to 4 numbers; use stat for one");
+    return { stats };
+  },
+  goal(r) {
+    if (typeof r.percent !== "number" || !(r.percent >= 0)) throw new Error("percent must be a number, 0 or more");
+    return { percent: r.percent, value: line(r.value, 16), unit: line(r.unit, 24), detail: line(r.detail, 60) };
+  },
+  steps(r) {
+    const steps = list(r.steps, "steps", 30).map((s, i) => need(line(s, 200), `step ${i + 1}`));
+    if (r.step !== undefined && !(Number.isInteger(r.step) && r.step >= 1 && r.step <= steps.length)) throw new Error(`step must be 1 to ${steps.length}`);
+    return { steps, ...(r.step ? { page: r.step - 1 } : {}) };
+  },
+  confirm(r) {
+    const body = need(String(r.body ?? "").replace(/\r/g, "").replace(/[^\S\n]+/g, " ").trim(), "body");
+    if (body.length > MAX_CONFIRM) throw new Error(`body is over ${MAX_CONFIRM} characters, too long to check on the lens`);
+    return { body };
+  },
+  pair(r, now) {
+    const half = (side) => {
+      const kind = r[side]?.kind;
+      if (!HALVES.includes(kind)) throw new Error(`${side} must be a ${HALVES.join(", ")}`);
+      return { kind, title: line(r[side].title, 40), ...KINDS[kind](r[side], now) };
+    };
+    return { left: half("left"), right: half("right") };
+  },
   chart(r) {
     const points = list(r.points, "points", MAX_POINTS).map((p, i) => {
       if (typeof p?.value !== "number" || !Number.isFinite(p.value)) throw new Error(`point ${i + 1} needs a number`);
-      return { label: line(p.label, 12), value: p.value };
+      return { label: line(p.label, ["donut", "ranked"].includes(r.chart) ? 40 : 12), value: p.value };
     });
-    return { chart: r.chart === "bar" ? "bar" : "line", points, value: line(r.value, 16), detail: line(r.detail, 60) };
+    const chart = r.chart ?? "line";
+    if (!CHARTS.includes(chart)) throw new Error(`chart must be one of ${CHARTS.join(", ")}`);
+    if (["donut", "ranked"].includes(chart)) {
+      if (points.some((p) => p.value < 0)) throw new Error(`${chart} can't show negative numbers; use bar`);
+      if (!points.some((p) => p.value > 0)) throw new Error("every value is 0, so there's nothing to draw; just say so");
+    }
+    const out = { chart, points, value: line(r.value, 16), unit: line(r.unit, 6), detail: line(r.detail, 60) };
+    if (chart !== "line" || !r.previous) return out;
+    const previous = list(r.previous, "previous", MAX_POINTS);
+    if (!previous.every((v) => typeof v === "number" && Number.isFinite(v))) throw new Error("previous must be numbers");
+    return { ...out, previous, previousLabel: line(r.previousLabel, 12) || "before" };
   },
   agenda(r, now) {
     const events = list(r.events, "events", MAX_ITEMS).map((e, i) => {
@@ -90,10 +133,10 @@ export function normalizeScreen(raw, previous = null, now = Date.now()) {
     id: crypto.randomUUID(),
     kind,
     title,
+    page: same?.page ?? 0,
     ...KINDS[kind](raw, now),
     ...(stay === undefined ? {} : { stay: Math.min(MAX_STAY_S, Math.max(5, Number(stay))) }),
-    ongoing: Boolean(raw.ongoing ?? same?.ongoing),
-    page: same?.page ?? 0,
+    ongoing: Boolean(raw.ongoing ?? same?.ongoing ?? kind === "steps"),
   };
 }
 
@@ -102,7 +145,15 @@ const TEXT = {
   list: (s) => s.items.map((it, i) => `${i + 1}. ${it.done === undefined ? "" : it.done ? "[x] " : "[ ] "}${it.text}`),
   stat: (s) => [[s.value, s.unit].filter(Boolean).join(" "), s.detail],
   timer: (s) => [`${countdown(s.endsAt, Date.now())} left`],
-  chart: (s) => [s.value, s.detail, s.points.map((p) => `${p.label} ${p.value}`.trim()).join(", ")],
+  chart: (s) => [
+    s.value, s.detail, s.points.map((p) => `${p.label} ${amount(p.value, s.unit)}`.trim()).join(", "),
+    s.previous && `${s.previousLabel}: ${s.previous.map((v) => amount(v, s.unit)).join(", ")}`,
+  ],
+  stats: (s) => s.stats.map((x) => [`${x.label}:`, x.value, x.detail && `(${x.detail})`].filter(Boolean).join(" ")),
+  goal: (s) => [`${Math.round(s.percent)}%`, [s.value, s.unit].filter(Boolean).join(" "), s.detail],
+  steps: (s) => s.steps.map((t, i) => `${i === (s.page || 0) ? "> " : ""}${i + 1}. ${t}`),
+  confirm: (s) => [s.body],
+  pair: (s) => [screenToText(s.left), screenToText(s.right)],
   agenda: (s) => s.events.map((e) => `${clock(e.start)} ${e.title}`),
   html: (s) => [s.html.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 600)],
 };

@@ -49,7 +49,65 @@ export function agendaPage(screen, now) {
   return { next, pages, page, from, rows: events.slice(from, from + AGENDA_ROWS) };
 }
 
+/** The step they're on and the one after. */
+export function stepOf({ steps, page = 0 }) {
+  const at = Math.min(page, steps.length - 1);
+  return { at, of: steps.length, now: steps[at], next: steps[at + 1] ?? "" };
+}
+
+function hardWrap(body, width) {
+  const out = [];
+  for (const para of body.split("\n")) {
+    let l = "";
+    for (const word of para.split(" ")) {
+      if (l && (l + " " + word).length > width) {
+        out.push(l);
+        l = "";
+      }
+      l += (l && " ") + word;
+      while (l.length > width) {
+        out.push(l.slice(0, width));
+        l = l.slice(width);
+      }
+    }
+    if (l || !para) out.push(l);
+  }
+  return out;
+}
+
+/** Something waiting for a yes. Every word gets shown, over pages if need be; nothing is cut. */
+export function confirmPage({ body, page = 0 }) {
+  let lines = hardWrap(body, 34);
+  const big = lines.length <= 3;
+  if (!big) lines = hardWrap(body, 46);
+  const per = big ? 3 : 5;
+  const pages = Math.max(1, Math.ceil(lines.length / per));
+  const at = Math.min(page, pages - 1);
+  return { big, pages, page: at, lines: lines.slice(at * per, (at + 1) * per) };
+}
+
+/** 48200 as "48.2k", with a money sign in front or anything else behind. */
+export function amount(v, unit = "") {
+  const a = Math.abs(v);
+  const [n, s] = a >= 999_950_000 ? [v / 1e9, "B"] : a >= 999_950 ? [v / 1e6, "M"] : a >= 10_000 ? [v / 1e3, "k"] : [v, ""];
+  const digits = String(+Math.abs(n).toFixed(Math.abs(n) < 1 ? 2 : 1));
+  const sign = v < 0 ? "-" : "";
+  return /^[$£€₹¥]/.test(unit) ? `${sign}${unit}${digits}${s}` : `${sign}${digits}${s}${unit}`;
+}
+
+/** Shares of a whole, biggest first, with the small ones gathered up. */
+export function shares(points, max) {
+  const sorted = points.filter((p) => p.value > 0).sort((a, b) => b.value - a.value);
+  const total = sorted.reduce((n, p) => n + p.value, 0);
+  const kept = sorted.length > max ? sorted.slice(0, max - 1) : sorted;
+  const rest = total - kept.reduce((n, p) => n + p.value, 0);
+  const all = sorted.length > max ? [...kept, { label: "Other", value: rest }] : kept;
+  return { total, parts: all.map((p) => ({ ...p, share: p.value / total })) };
+}
+
 export function pageCount(screen, now = Date.now()) {
+  if (screen?.kind === "steps") return screen.steps.length;
+  if (screen?.kind === "confirm") return confirmPage(screen).pages;
   if (screen?.kind === "agenda") return agendaPage(screen, now).pages;
   if (screen?.kind === "list") return Math.max(1, Math.ceil(screen.items.length / PAGE_ITEMS));
   return screen?.kind === "text" ? chunks(screen.body).length : 1;

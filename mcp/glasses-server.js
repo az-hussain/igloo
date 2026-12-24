@@ -30,15 +30,27 @@ async function post(path, body) {
   return { isError: !res.ok, content: [{ type: "text", text }] };
 }
 
+const points = z.array(z.object({ label: z.string(), value: z.number() })).optional()
+  .describe("chart: oldest first for line and bar, short labels, at most 40. donut and ranked sort themselves");
+const chart = z.enum(["line", "bar", "donut", "ranked"]).optional()
+  .describe("chart: line for change over time, bar for comparing days or a few items, donut for shares of a whole, ranked for biggest first with longer names (up to 5 show)");
+const value = z.string().optional().describe("stat: the big value, e.g. '$48k'. chart: headline value. goal: how much so far, e.g. '$720k'");
+const unit = z.string().optional().describe("stat, goal: small text after the value, e.g. 'of $1M'. chart: what the points are in, '$' or 'h'");
+const detail = z.string().optional().describe("stat, chart, goal: one supporting line, e.g. 'up 12% on last week'");
+const percent = z.number().optional().describe("goal: percent done, e.g. 72");
+const previous = z.array(z.number()).optional().describe("line chart: the same days last time, drawn faintly behind");
+const previousLabel = z.string().optional().describe("line chart: name for previous, e.g. 'last wk'");
+const half = z.object({ kind: z.enum(["stat", "chart", "goal"]), title: z.string(), value, unit, detail, percent, chart, points, previous }).optional();
+
 server.tool(
   "show",
   "Set the main screen on the user's glasses, replacing whatever is there. For things to look at and work with, not for one-sentence answers. You send data and it's drawn for you. To update a screen, call it again with the full new content and the same title and kind.",
   {
-    kind: z.enum(["text", "list", "stat", "chart", "agenda", "timer", "html"]).describe(
-      "text: body. list: items. stat: one big value, with unit and detail. chart: points, plus an optional headline value. agenda: events, drawn as a timeline with names. timer: counts down minutes. html: anything the others can't do."
+    kind: z.enum(["text", "list", "stat", "stats", "chart", "goal", "pair", "agenda", "timer", "steps", "confirm", "html"]).describe(
+      "text: body. list: items. stat: one big value, with unit and detail. stats: two to four values. chart: points, plus an optional headline value. goal: a ring showing percent done. pair: two of stat, chart and goal side by side, when seeing them together matters. steps: instructions, one big step at a time. confirm: something waiting for their yes before you do it. agenda: events, drawn as a timeline with names. timer: counts down minutes. html: anything the others can't do."
     ),
     title: z.string().describe("Short heading, e.g. 'Today'"),
-    body: z.string().optional().describe("text: plain text"),
+    body: z.string().optional().describe("text: plain text. confirm: exactly what will happen, or every word of the message"),
     items: z
       .array(
         z.object({
@@ -49,11 +61,12 @@ server.tool(
       )
       .optional()
       .describe("list: shown numbered, six at a time; they can say 'more'"),
-    value: z.string().optional().describe("stat: the big value, e.g. '$48k'. chart: headline value"),
-    unit: z.string().optional().describe("stat: small text after the value"),
-    detail: z.string().optional().describe("stat, chart: one supporting line, e.g. 'up 12% on last week'"),
-    chart: z.enum(["line", "bar"]).optional().describe("chart: line for change over time, bar for comparing"),
-    points: z.array(z.object({ label: z.string(), value: z.number() })).optional().describe("chart: oldest first, short labels, at most 40"),
+    value, unit, detail, percent, chart, points, previous, previousLabel,
+    stats: z.array(z.object({ label: z.string(), value: z.string(), detail: z.string().optional() })).optional().describe("stats: two to four, short; detail is a word or two"),
+    left: half.describe("pair: left half"),
+    right: half.describe("pair: right half"),
+    steps: z.array(z.string()).optional().describe("steps: one instruction each, ideally under 60 characters. They say 'next' and 'back'"),
+    step: z.number().int().optional().describe("steps: which to show, from 1. Leave out to stay where they are"),
     events: z
       .array(z.object({ title: z.string(), start: z.string().describe("HH:MM (24-hour) for today; ISO with the date for any other day"), end: z.string().optional() }))
       .optional()
