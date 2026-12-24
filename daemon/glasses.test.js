@@ -1,18 +1,23 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtempSync, mkdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createGlasses, localCommand, doingLabel, pcmToWav } from "./glasses.js";
 import { normalizeScreen, screenToText } from "./screens.js";
 import { readTasks, tidyEvents, createHome } from "./home.js";
 import { createEars } from "../glasses/ears.js";
 import { createLook } from "../glasses/look.js";
+import { createWear } from "../glasses/wear.js";
 import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown } from "../glasses/view.js";
 
 const open = [];
 after(() => open.forEach((s) => { s.closeAllConnections(); s.close(); }));
 
-async function hub(runTurn, events = async () => []) {
+async function hub(runTurn, events = async () => [], igloo) {
   const g = createGlasses({
+    igloo,
     config: { port: 0, token: "phone", agentToken: "agent", owner: "me" },
     codeDir: new URL("..", import.meta.url).pathname,
     runTurn: (p, onTool) => runTurn(p, api, onTool),
@@ -388,4 +393,39 @@ test("ears: silence, a bump and steady noise all time out as quiet", () => {
   const street = createEars();
   feed(street, 150, 1000);
   assert.match(feed(street, 300, 20000), /^quiet/);
+});
+
+test("off their face: only after a pause, only if worn has been reported, never from an empty report", () => {
+  const w = createWear();
+  const s = (o) => ({ connectType: "connected", batteryLevel: 80, isWearing: false, isInCase: false, isCharging: false, ...o });
+  w.update(s(), 1000);
+  assert.equal(w.off(99_000), false, "never said worn, so not worn means nothing");
+  w.update(s({ isWearing: true }), 100_000);
+  w.update(s({ batteryLevel: 0 }), 101_000);
+  w.update(s({ connectType: "connecting" }), 101_000);
+  assert.equal(w.off(200_000), false);
+  w.update(s(), 200_000);
+  assert.equal(w.off(205_000), false);
+  w.update(s({ batteryLevel: 79 }), 206_000);
+  assert.equal(w.off(210_000), true, "a later report doesn't restart the wait");
+  w.used();
+  w.update(s(), 211_000);
+  assert.equal(w.off(300_000), false, "a tap wins");
+  w.update(s({ isInCase: true }), 300_000);
+  assert.equal(w.off(310_000), true);
+  w.update(s({ isWearing: true }), 311_000);
+  assert.equal(w.off(311_000), false);
+});
+
+test("battery reports are logged, and look up can be switched by voice", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "igloo-"));
+  mkdirSync(join(dir, "daemon"));
+  const api = await hub(async () => "asked", undefined, dir);
+  assert.equal((await api("/glasses/battery", { level: 80, worn: true, off: false, tilt: true, evil: "x", used: { all: 300.4, lit: 20, mic: 3, tilt: 300 } })).status, 200);
+  const { at, ...entry } = JSON.parse(readFileSync(join(dir, "daemon/battery.log"), "utf8"));
+  assert.deepEqual(entry, { level: 80, worn: true, off: false, tilt: true, allS: 300, litS: 20, micS: 3, tiltS: 300 });
+  for (const [t, want] of [["Turn off look up.", "tilt off"], ["Turn look up on", "tilt on"], ["tilt off", "tilt off"], ["Turn on tilt detection", "tilt on"],
+    ["look up the weather", null], ["look up", null], ["turn off the lights", null]]) assert.equal(localCommand(t), want, t);
+  await api("/v1/chat/completions", say("turn off look up"));
+  assert.equal((await api("/glasses/state?rev=0")).data.tilt, false);
 });

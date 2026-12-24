@@ -3,15 +3,17 @@ import { recall, textPage, strip, headsUp, DEFAULT_STAY_S } from "./view.js";
 import { tiles, mirror, TILES, W, H } from "./draw.js";
 import { createEars } from "./ears.js";
 import { createLook } from "./look.js";
+import { createWear } from "./wear.js";
 
 const token = new URLSearchParams(location.search).get("t") || "";
 const MAX_TALK_MS = 30_000;
 const FORGET_NOTE_MS = 5 * 60_000;
 const NOTE_MS = 30_000; // on a screen that stays lit
+const BATTERY_MS = 5 * 60_000;
 const $ = (id) => document.getElementById(id);
 
 // What the Mac last told us, plus what only this app knows
-const hub = { screen: null, keep: false, note: "", noteId: 0, heard: "", doing: "", nudge: null, home: null, thinking: false, done: 0, hides: 0 };
+const hub = { screen: null, keep: false, note: "", noteId: 0, heard: "", doing: "", nudge: null, home: null, thinking: false, done: 0, hides: 0, tilt: true };
 const local = { listening: false, offline: false, problem: "", hiddenNote: 0, seenNudge: null, picture: null };
 let bridge = null;
 
@@ -120,6 +122,7 @@ const busy = () => talking || local.listening || hub.thinking;
 
 function wake(looked = false) {
   const now = Date.now();
+  if (wear.off(now)) return asleep ? undefined : sleep(); // nobody to see it
   if (asleep) {
     showing = recall({ ...hub, usedAt, sleptAt, now });
     if (now - sleptAt > FORGET_NOTE_MS && hub.noteId === noteAtSleep) local.hiddenNote = hub.noteId;
@@ -145,6 +148,8 @@ function sleep() {
 let lastTick = Date.now();
 function tick() {
   const now = Date.now();
+  const off = wear.off(now);
+  power(now, off);
   const timer = hub.screen?.kind === "timer" && hub.screen;
   if (timer && lastTick < timer.endsAt && now >= timer.endsAt) {
     showing = "screen";
@@ -152,7 +157,8 @@ function tick() {
     wake();
   }
   const soon = headsUp(hub.home, now);
-  if (soon && !alerted.has(soon.key)) {
+  // Off their face, leave it unconfirmed so the Mac sends a text instead
+  if (soon && !off && !alerted.has(soon.key)) {
     alerted.add(soon.key);
     alert = { ...soon, since: now };
     if (asleep) wake();
@@ -176,6 +182,66 @@ function tick() {
   if (busy()) awakeUntil = Math.max(awakeUntil, now + 10_000);
   if (now > awakeUntil && !hub.keep) return sleep();
   if (newMinute || hub.thinking || (timer && showing === "screen" && now < timer.endsAt + 1000)) draw();
+}
+
+// ── Power ───────────────────────────────────────────────────────────────────
+//
+// Off their face the lens stays dark and tilt isn't read. The battery level goes
+// to the Mac with what was running since the last report, so drain can be compared.
+
+const wear = createWear();
+let look = createLook();
+let tiltOn = null; // null: not known, ask again
+let settingTilt = false;
+let wasOff = false;
+let used = { lit: 0, mic: 0, tilt: 0, all: 0 }; // seconds
+let reported = "";
+let reportedAt = 0;
+let reporting = false;
+let powerAt = Date.now();
+
+function power(now, off) {
+  const s = (now - powerAt) / 1000;
+  powerAt = now;
+  used.all += s;
+  if (!asleep) used.lit += s;
+  if (ears) used.mic += s;
+  if (tiltOn) used.tilt += s;
+  if (off && !wasOff) {
+    alert = null;
+    endConversation();
+    sleep();
+  }
+  wasOff = off;
+  setTilt(!off && hub.tilt !== false);
+  reportBattery(now, off);
+}
+
+async function setTilt(on) {
+  if (!bridge || settingTilt || tiltOn === on) return;
+  settingTilt = true;
+  if (await tell(bridge.imuControl(on, 300))) {
+    if (on) look = createLook(); // the old resting tilt means nothing now
+    tiltOn = on;
+  }
+  settingTilt = false;
+}
+
+async function reportBattery(now, off) {
+  const status = { ...wear.status(), off, tilt: Boolean(tiltOn) };
+  const key = JSON.stringify(status);
+  if (status.level === undefined || reporting || (key === reported && now - reportedAt < BATTERY_MS)) return;
+  reporting = true;
+  const sent = used;
+  used = { lit: 0, mic: 0, tilt: 0, all: 0 };
+  try {
+    await call("/glasses/battery", { body: JSON.stringify({ ...status, used: sent }), timeout: 5000 });
+    reported = key;
+    reportedAt = now;
+  } catch {
+    for (const k in used) used[k] += sent[k]; // goes with the next one
+  }
+  reporting = false;
 }
 
 // ── Lens ────────────────────────────────────────────────────────────────────
@@ -385,8 +451,6 @@ function listenAgain() {
 
 // ── Input ───────────────────────────────────────────────────────────────────
 
-const look = createLook();
-
 function onEvent(event) {
   if (event.audioEvent) {
     const verdict = ears?.hear(event.audioEvent.audioPcm);
@@ -397,11 +461,13 @@ function onEvent(event) {
   const input = event.sysEvent ?? event.textEvent;
   if (!input) return;
   // The host drops zero-valued fields, so a click can arrive with no eventType
-  switch (input.eventType ?? Ev.CLICK_EVENT) {
+  const type = input.eventType ?? Ev.CLICK_EVENT;
+  if ([Ev.CLICK_EVENT, Ev.DOUBLE_CLICK_EVENT, Ev.LONG_PRESS_EVENT].includes(type)) wear.used();
+  switch (type) {
     case Ev.IMU_DATA_REPORT: {
       const { x = 0, y = 0, z = 0 } = input.imuData ?? {};
       const lifted = look(x, y, z);
-      if (!lifted) return;
+      if (!lifted || wear.off()) return;
       // Axes are undocumented; the numbers let us tune this from real use
       if (asleep) call("/glasses/look", { body: JSON.stringify(lifted) }).catch(() => {});
       return wake(true);
@@ -418,14 +484,13 @@ function onEvent(event) {
       if (talking) return endConversation();
       return bridge.shutDownPageContainer(1);
     case Ev.FOREGROUND_EXIT_EVENT: // the glasses' own menu closed; we're still up
-      return watchHead();
+      tiltOn = null; // it may have been switched off; the next tick puts it back
+      return;
     case Ev.ABNORMAL_EXIT_EVENT:
     case Ev.SYSTEM_EXIT_EVENT:
       return endConversation(); // never leave the mic on behind another screen
   }
 }
-
-const watchHead = () => bridge.imuControl(true, 300).catch(() => false);
 
 // ── Start ───────────────────────────────────────────────────────────────────
 
@@ -451,5 +516,12 @@ if (result !== 0) console.error(`lens page was not created: ${result}`);
 shown = { page: "blank", texts: { blank: " " }, tiles: [] };
 bridge = b;
 b.onEvenHubEvent(onEvent);
-watchHead();
+let glassesSn = "";
+b.onDeviceStatusChanged((s) => {
+  if (!glassesSn || !s.sn || s.sn === glassesSn) wear.update(s); // a ring reports here too
+});
+b.getDeviceInfo().then((info) => {
+  glassesSn = info?.sn ?? "";
+  if (info?.status) wear.update(info.status);
+}).catch(() => {});
 draw();

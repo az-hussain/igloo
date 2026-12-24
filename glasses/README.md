@@ -36,3 +36,9 @@ pause, answers, then listens again for 10 seconds. Quiet, "that's all" or a doub
     igloo glasses --whisper-model <path to ggml model>
 
 A quick tunnel gets a new address each time it starts; use a named tunnel to keep one.
+
+## Battery
+
+The app reports the battery level whenever it changes, and every five minutes, to `daemon/battery.log` in the agent's home. Each line has the seconds since the last one that the app ran (`allS`), the lens was lit (`litS`), the mic was on (`micS`) and tilt was read (`tiltS`). Say "turn off look up" or "turn on look up" to compare.
+
+Ten seconds after the glasses come off, or go in the case, the lens goes dark and tilt isn't read. Meeting warnings go out as texts until they're back on.

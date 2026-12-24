@@ -15,7 +15,7 @@
 
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, rmSync, mkdtempSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync, rmSync, mkdtempSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 import crypto from "node:crypto";
@@ -48,6 +48,8 @@ export function localCommand(text) {
   if (/^((go|take me|back|go back|show) )?(to )?(the )?home( screen)?$/.test(t)) return "home";
   if (/^(hide|close|dismiss|clear)( (this|that|it|the screen))?$|^go (to sleep|dark)$/.test(t)) return "hide";
   if (/^(keep|leave) (this|that|it|the screen) (up|on|open)$|^stay (awake|on|up)$/.test(t)) return "keep";
+  const tilt = /^(?:turn |switch )?(on |off )?(?:the )?(?:tilt|head tilt|look up)(?: wake| detection)?( on| off)?$/.exec(t);
+  if (tilt && Boolean(tilt[1]) !== Boolean(tilt[2])) return `tilt ${(tilt[1] || tilt[2]).trim()}`;
   if (/^(show )?(me )?more$|^next( page)?$/.test(t)) return "next";
   if (/^(go )?back$|^previous( page)?$/.test(t)) return "back";
   return null;
@@ -144,7 +146,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
   const state = {
     rev: Date.now(), done: Date.now(), pending: 0,
     screen: null, screenAt: 0, keep: false, hides: 0,
-    note: "", noteId: Date.now(), heard: "", doing: "", nudge: null,
+    note: "", noteId: Date.now(), heard: "", doing: "", nudge: null, tilt: true,
   };
   const pictures = new Map(); // screen id -> PNG, for HTML screens
   let issued = state.done; // turn ids; time-based for the same reason
@@ -187,6 +189,11 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     if (command === "home") return clearScreen(), say(""), "Home.";
     if (command === "hide") return bump({ screen: null, keep: false, note: "", nudge: null, hides: state.hides + 1 }), "Hidden.";
     if (command === "keep") return bump({ keep: true }), say("Staying up."), "Staying up.";
+    if (command?.startsWith("tilt")) {
+      const on = command === "tilt on";
+      const words = on ? "Look up is on." : "Look up is off. Tap to wake.";
+      return bump({ tilt: on }), say(words), words;
+    }
     const pages = pageCount(state.screen);
     if (!command || pages < 2) return null;
     const page = Math.max(0, Math.min(pages - 1, (state.screen.page || 0) + (command === "next" ? 1 : -1)));
@@ -322,9 +329,9 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       clearTimeout(timer);
       waiters.delete(send);
       lastPollAt = Date.now();
-      const { rev, done, screen, keep, hides, note, noteId, heard, doing, nudge } = state;
+      const { rev, done, screen, keep, hides, note, noteId, heard, doing, nudge, tilt } = state;
       json(res, 200, {
-        rev, done, keep, hides, note, noteId, heard, doing, nudge, screen,
+        rev, done, keep, hides, note, noteId, heard, doing, nudge, tilt, screen,
         screenAge: Date.now() - state.screenAt, home: home.get(), thinking: state.pending > 0,
       });
     };
@@ -344,6 +351,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     "/app/draw.js": ["glasses/draw.js", "text/javascript; charset=utf-8"],
     "/app/ears.js": ["glasses/ears.js", "text/javascript; charset=utf-8"],
     "/app/look.js": ["glasses/look.js", "text/javascript; charset=utf-8"],
+    "/app/wear.js": ["glasses/wear.js", "text/javascript; charset=utf-8"],
     "/app/sdk.js": [
       "daemon/node_modules/@evenrealities/even_hub_sdk/dist/index.js",
       "text/javascript; charset=utf-8",
@@ -408,6 +416,14 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       case "POST /glasses/warned":
         home.warned(String(JSON.parse(await readBody(req, 4096)).key));
         return json(res, 200, { ok: true });
+      case "POST /glasses/battery": {
+        const b = JSON.parse(await readBody(req, 1024));
+        const entry = { at: new Date().toISOString() };
+        for (const k of ["level", "worn", "inCase", "charging", "off", "tilt"]) if (["number", "boolean"].includes(typeof b[k])) entry[k] = b[k];
+        for (const k of ["all", "lit", "mic", "tilt"]) entry[`${k}S`] = Math.round(Number(b.used?.[k]) || 0);
+        if (igloo) appendFileSync(resolve(igloo, "daemon/battery.log"), JSON.stringify(entry) + "\n");
+        return json(res, 200, { ok: true });
+      }
       case "POST /glasses/look": {
         const seen = JSON.parse(await readBody(req, 1024));
         log(`GLASSES LOOK: ${JSON.stringify({ swing: Number(seen.swing), rest: (seen.rest || []).map(Number), at: (seen.at || []).map(Number) })}`);
