@@ -10,6 +10,7 @@ import { readTasks, tidyEvents, createHome } from "./home.js";
 import { createEars } from "../glasses/ears.js";
 import { createLook } from "../glasses/look.js";
 import { createStill } from "../glasses/still.js";
+import { tidyForecast, headline } from "./weather.js";
 import { createAlerts } from "./alerts.js";
 import { createWear } from "../glasses/wear.js";
 import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown, stepOf, confirmPage, amount, shares, alertLines, timerLabel, takeovers, inMeeting } from "../glasses/view.js";
@@ -40,6 +41,7 @@ async function hub(runTurn, events = async () => [], igloo) {
     });
     return { status: r.status, data: await r.json() };
   };
+  api.base = base;
   return api;
 }
 
@@ -639,7 +641,10 @@ test("reviews: quiet until asked for, needs first, numbering carries on, done fr
 
 test("each secret opens only its own door", async () => {
   const api = await hub(async () => "ok");
-  assert.equal((await api("/glasses/press/press", null, "")).status, 200);
+  const press = async () => (await fetch(`${api.base}/glasses/press/press`)).text();
+  assert.match(await press(), /isn't open/, "nothing to turn on");
+  await api("/glasses/state?rev=0");
+  assert.equal(await press(), "ok");
   assert.equal((await api("/glasses/state?rev=0")).data.presses, 1);
   assert.equal((await api("/glasses/press/phone", null, "")).status, 401);
   const alert = { key: "agent:1", level: "needs", title: "Needs you" };
@@ -649,4 +654,28 @@ test("each secret opens only its own door", async () => {
   await api("/glasses/alert", { key: "agent:1", clear: true }, "alerts");
   assert.equal((await api("/glasses/state?rev=0")).data.alerts.waiting.length, 0);
   for (const path of ["/glasses/screen", "/glasses/say", "/glasses/review"]) assert.equal((await api(path, LIST, "alerts")).status, 401);
+});
+
+test("weather: rain lands in the hour it falls, at the city's own time", () => {
+  const n = 14, t0 = Date.UTC(2026, 11, 24, 20) / 1000;
+  const wetAt = (i) => i === 3 || i === 4;
+  const f = tidyForecast("New York", {
+    utc_offset_seconds: -18000,
+    current: { temperature_2m: 40.6, apparent_temperature: 35.5, weather_code: 3, wind_speed_10m: 8 },
+    daily: { temperature_2m_max: [44], temperature_2m_min: [31] },
+    hourly: {
+      time: Array.from({ length: n }, (_, i) => t0 + i * 3600), temperature_2m: Array(n).fill(40), snowfall: Array(n).fill(0),
+      precipitation: Array.from({ length: n }, (_, i) => (wetAt(i) ? 1 : 0)), precipitation_probability: Array.from({ length: n }, (_, i) => (wetAt(i) ? 80 : 10)),
+    },
+  }, true);
+  assert.deepEqual([f.now, f.sky, f.hours[0].hour, f.hours.length], [41, "Cloudy", 15, 13]);
+  assert.equal(f.headline, "Rain from 5pm, dry by 7pm");
+  assert.match(screenToText(normalizeScreen({ kind: "weather", ...f })), /17: 40° 80% rain/);
+  const h = (chances, snow = false) => chances.map((chance, i) => ({ hour: (22 + i) % 24, chance, snow }));
+  assert.equal(headline(h([80, 0]), 5, "mph"), "Rain until 11pm");
+  assert.equal(headline(h([80, 0, 80]), 5, "mph"), "Rain until 11pm, back at 12am");
+  assert.equal(headline(h([0, 80, 0, 80]), 5, "mph"), "Rain from 11pm to 12am, back at 1am");
+  assert.equal(headline(h([80, 80], true), 5, "mph"), "Snow for the next 12 hours");
+  assert.equal(headline(h([10, 0]), 25, "mph"), "Dry, but windy: 25 mph");
+  assert.throws(() => normalizeScreen({ kind: "weather", now: 4 }), /no forecast/);
 });

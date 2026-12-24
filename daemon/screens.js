@@ -76,6 +76,11 @@ const KINDS = {
     return { items };
   },
   stat: (r) => ({ value: need(line(r.value, 16), "value"), unit: line(r.unit, 24), detail: line(r.detail, 80) }),
+  // Filled in from the forecast, never by the agent
+  weather({ now, feels, high, low, sky, hours, headline }) {
+    if (![now, feels, high, low].every(finite) || !hours?.length) throw new Error("no forecast");
+    return { now, feels, high, low, sky, hours, headline };
+  },
   review(r) {
     const lines = (v, what) => (v ?? []).map((t, i) => need(line(t, 160), `${what} ${i + 1}`));
     const [needs, rest] = [lines(r.needs, "needs item"), lines(r.rest, "rest item")];
@@ -170,6 +175,10 @@ const TEXT = {
   text: (s) => [s.body],
   list: (s) => s.items.map((it, i) => `${i + 1}. ${it.done === undefined ? "" : it.done ? "[x] " : "[ ] "}${it.text}`),
   stat: (s) => [[s.value, s.unit].filter(Boolean).join(" "), s.detail],
+  weather: (s) => [
+    `${s.now}° now, ${s.sky.toLowerCase()}, feels like ${s.feels}°. High ${s.high}°, low ${s.low}°.`, `${s.headline}.`,
+    `By hour (24h): ${s.hours.map((h) => `${h.hour}: ${h.temp}°${h.chance ? ` ${h.chance}% ${h.snow ? "snow" : "rain"}` : ""}`).join(", ")}`,
+  ],
   review: (s) => [
     ...s.needs.map((t, i) => `${i + 1}. ${t}`),
     s.rest.length && "Already handled or just to know:",

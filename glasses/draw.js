@@ -2,7 +2,7 @@
 
 import { homeView, dayLine, agendaPage, stepOf, confirmPage, clock } from "./view.js";
 import { canvas, c, W, H, TONE, LEFT, RIGHT, text, line, block, wrap, fit } from "./ink.js";
-import { drawStat, drawStats, drawChart, drawGoal } from "./charts.js";
+import { drawStat, drawStats, drawChart, drawGoal, drawWeather } from "./charts.js";
 
 export { W, H };
 export const TILES = [[0, 0], [288, 0], [0, 114], [288, 114]];
@@ -123,7 +123,7 @@ function drawPair({ left, right }) {
 
 const DRAW = {
   stat: drawStat, stats: drawStats, chart: drawChart, goal: drawGoal, pair: drawPair,
-  agenda: drawAgenda, steps: drawSteps, confirm: drawConfirm,
+  agenda: drawAgenda, weather: drawWeather, steps: drawSteps, confirm: drawConfirm,
 };
 
 /** Screens with room in the top right corner for a timer; on the rest it goes on the strip. */

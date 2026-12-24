@@ -22,6 +22,7 @@ import crypto from "node:crypto";
 import { normalizeScreen, screenToText, renderHtml } from "./screens.js";
 import { createHome } from "./home.js";
 import { createAlerts } from "./alerts.js";
+import { forecast } from "./weather.js";
 import { pageCount, homeView, countdown } from "../glasses/view.js";
 
 const REPLY_DEADLINE_MS = 45_000; // Even waits at least 15s; its real limit is undocumented, hang-ups are logged
@@ -191,6 +192,8 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     remind: (text) => config.remind !== false && textOwner(text),
   });
 
+  const appOpen = () => waiters.size > 0 || Date.now() - lastPollAt < APP_ACTIVE_MS;
+
   const say = (note) => bump({ note, noteId: state.noteId + 1 });
 
   async function setScreen(raw) {
@@ -199,6 +202,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       else alerts.startTimer(raw.title, Number(raw.minutes));
       return;
     }
+    if (raw.kind === "weather") raw = { ...raw, ...(await forecast(raw.place)) };
     const screen = normalizeScreen(raw, state.screen);
     if (screen.kind === "html") {
       const png = await renderHtml(screen.html, config.chrome);
@@ -321,7 +325,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         side && texts && `Recent iMessages with them, for context only (already handled):\n${texts}`,
         "",
         "This came from their glasses, NOT iMessage: do not reply with the imsg tool. The lens has two places, visible together:",
-        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), stats (two to four), chart (line, bar, stacked, donut, ranked; line and bar can compare a few series), goal (progress), pair (two of those side by side), agenda, steps (instructions, one at a time), text. timer runs small in the corner and takes over when it's done, so it never replaces the screen. You send the data; it's drawn for you. Use html only when none of them can do it.",
+        "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), stats (two to four), chart (line, bar, stacked, donut, ranked; line and bar can compare a few series), goal (progress), weather (give the city; the forecast is looked up for you), pair (two of those side by side), agenda, steps (instructions, one at a time), text. timer runs small in the corner and takes over when it's done, so it never replaces the screen. You send the data; it's drawn for you. Use html only when none of them can do it.",
         "- REPLY LINE, your final output: you talking to them, under the main screen. It's for what you did, an answer, or a question back.",
         "They read both at once, so never say the same thing in both. If the answer is just a sentence (\"it's empty\", \"at 3pm\"), don't call show; reply. If you do call show, the reply adds to it (\"Two left.\") and doesn't describe it.",
         "- If you change something the screen shows, make the real change first, then call show again with the full updated screen. Keep the title, kind and item ids the same.",
@@ -467,8 +471,10 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     // An iPhone Shortcut calls this. Its secret can only turn the glasses' mic on or send what they said.
     if (config.pressToken && url.pathname.startsWith("/glasses/press/")) {
       if (!secretMatches(url.pathname.slice(15), config.pressToken)) return json(res, 401, { error: "unauthorized" });
-      bump({ presses: state.presses + 1, pressedAt: Date.now() });
-      return json(res, 200, { ok: true });
+      const open = appOpen();
+      if (open) bump({ presses: state.presses + 1, pressedAt: Date.now() });
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+      return res.end(open ? "ok" : "Atlas isn't open on your glasses.");
     }
     // Coding agents on this Mac. Their token can only raise and clear alerts.
     if (key === "POST /glasses/alert") {
@@ -486,8 +492,12 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       if (!bearerMatches(req, config.agentToken)) return json(res, 401, { error: "unauthorized" });
       try {
         const body = JSON.parse((await readBody(req, MAX_JSON)).toString() || "{}");
+        let showing;
         if (key.endsWith("home")) clearScreen();
-        else if (key.endsWith("screen")) await setScreen(body);
+        else if (key.endsWith("screen")) {
+          const screen = await setScreen(body);
+          if (screen?.kind === "weather") showing = screenToText(screen); // the agent hasn't seen the numbers
+        }
         else if (key.endsWith("review")) {
           const { title, needs, rest } = normalizeScreen({ ...body, kind: "review" });
           if (!title) throw new Error("title is required");
@@ -496,7 +506,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
           if (!alerts.endReview(body.title)) throw new Error(`no open review called "${body.title}"`);
           if (state.screen?.kind === "review") clearScreen();
         } else alerts.add({ level: body.level, title: body.title, detail: body.detail });
-        return json(res, 200, { ok: true, open: waiters.size > 0 || Date.now() - lastPollAt < APP_ACTIVE_MS });
+        return json(res, 200, { ok: true, showing, open: appOpen() });
       } catch (e) {
         return json(res, 400, { error: e.message });
       }

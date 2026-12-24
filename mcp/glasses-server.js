@@ -27,6 +27,7 @@ async function post(path, body) {
   });
   const out = await res.json();
   const text = !res.ok ? `Not shown: ${out.error}` : out.open ? "Done." : "Saved, but the glasses app isn't open right now.";
+  if (out.showing) return { content: [{ type: "text", text: `${text} It shows:\n${out.showing}` }] };
   return { isError: !res.ok, content: [{ type: "text", text }] };
 }
 
@@ -49,8 +50,8 @@ server.tool(
   "show",
   "Set the main screen on the user's glasses, replacing whatever is there. For things to look at and work with, not for one-sentence answers. You send data and it's drawn for you. To update a screen, call it again with the full new content and the same title and kind.",
   {
-    kind: z.enum(["text", "list", "stat", "stats", "chart", "goal", "pair", "agenda", "timer", "steps", "confirm", "html"]).describe(
-      "text: body. list: items. stat: one big value, with unit and detail. stats: two to four values. chart: points, plus an optional headline value. goal: a ring showing percent done. pair: two of stat, chart and goal side by side, when seeing them together matters. steps: instructions, one big step at a time. confirm: something waiting for their yes before you do it. agenda: events, drawn as a timeline with names. timer: counts down minutes in the corner, without replacing the screen, and lights the lens when done. html: anything the others can't do."
+    kind: z.enum(["text", "list", "stat", "stats", "chart", "goal", "pair", "agenda", "timer", "weather", "steps", "confirm", "html"]).describe(
+      "text: body. list: items. stat: one big value, with unit and detail. stats: two to four values. chart: points, plus an optional headline value. goal: a ring showing percent done. pair: two of stat, chart and goal side by side, when seeing them together matters. steps: instructions, one big step at a time. confirm: something waiting for their yes before you do it. agenda: events, drawn as a timeline with names. timer: counts down minutes in the corner, without replacing the screen, and lights the lens when done. weather: now and the next 12 hours for place; the forecast is looked up for you and comes back with the result, so don't search first. html: anything the others can't do."
     ),
     title: z.string().describe("Short heading, e.g. 'Today'"),
     body: z.string().optional().describe("text: plain text. confirm: exactly what will happen, or every word of the message"),
@@ -74,6 +75,7 @@ server.tool(
       .array(z.object({ title: z.string(), start: z.string().describe("HH:MM (24-hour) for today; ISO with the date for any other day"), end: z.string().optional() }))
       .optional()
       .describe("agenda: one day's events"),
+    place: z.string().optional().describe("weather: a city, never an address. Add the full state or country name if it's ambiguous, e.g. 'Portland, Maine'"),
     minutes: z.number().optional().describe("timer: how long to count down, named by title. 0 stops it"),
     html: z.string().optional().describe(
       "html: body markup with inline styles for a 576x228 px black canvas. It can't page itself, so if there's more, say so on it and show the next part when they ask. Shown in shades of green, so use white and greys, big type (20px or more) and few elements. No scripts, network or external files; inline SVG works."

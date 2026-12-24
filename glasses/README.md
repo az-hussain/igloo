@@ -35,6 +35,8 @@ If the app doesn't confirm a takeover within 10 seconds, the owner gets a text (
 **Coding agents** raise alerts through `scripts/glasses-alert.js`, a Claude Code hook. It reads
 `~/.config/igloo-glasses.json` (`{ "url": "http://127.0.0.1:8790", "token": <alertToken> }`).
 
+**Weather** comes from Open-Meteo, looked up by the daemon. It is sent a city name and nothing else.
+
 **Sleep**: each screen stays lit for a time the agent picks, then the lens goes blank.
 Looking up brings back the last screen for 5 minutes, or until it's finished if the agent
 marked it `ongoing`; after that, home.

@@ -1,7 +1,7 @@
 /** Numbers and charts. Each draws across the whole lens, or in half of it when paired. */
 
 import { amount, shares } from "./view.js";
-import { c, TONE, LEFT, RIGHT, text, line, block, measure } from "./ink.js";
+import { c, TONE, LEFT, RIGHT, text, line, block, measure, fit } from "./ink.js";
 
 const FULL = { l: LEFT, r: RIGHT };
 const SHADES = ["#ffffff", "#bbbbbb", "#888888", "#666666", "#4c4c4c"];
@@ -16,9 +16,24 @@ export function drawStat(s, b = FULL) {
     if (s.detail) text(s.detail, b.l, s.unit ? 178 : 150, 20, 1, { max: w });
     return;
   }
-  const used = text(s.value, b.l - 2, 122, 84, 2, { max: s.unit ? 400 : w });
-  if (s.unit) text(s.unit, b.l + used + 12, 122, 28, 1, { max: w - used - 12 });
-  if (s.detail) text(s.detail, b.l, 166, 25, 1, { max: w });
+  // Beside the number if both fit, otherwise under it; centered either way
+  const beside = [s.unit && { t: s.unit, size: 34, tone: 1 }, ...(s.detail ? fit(s.detail, 210, [[25, 2], [21, 3]]).lines.map((t) => ({ t, size: 23, tone: 1 })) : [])].filter(Boolean);
+  const side = beside.length ? Math.min(210, Math.max(...beside.map((l) => measure(l.t, l.size)))) : 0;
+  const gap = side ? 26 : 0;
+  let size = 132;
+  while (size > 96 && measure(s.value, size) > w - side - gap) size -= 4;
+  const wide = measure(s.value, size);
+  if (wide <= w - side - gap) {
+    const x = b.l + (w - wide - gap - side) / 2;
+    text(s.value, x, 130 + size * 0.35, size, 2);
+    const steps = beside.map((l) => l.size + 8);
+    let y = 130 - steps.reduce((n, h) => n + h, 0) / 2;
+    beside.forEach((l, i) => text(l.t, x + wide + gap, (y += steps[i]) - 8, l.size, l.tone, { max: 211 }));
+    return;
+  }
+  const mid = (b.l + b.r) / 2;
+  text(s.value, mid, 136, 96, 2, { align: "center", max: w, min: 40 });
+  text([s.unit, s.detail].filter(Boolean).join(", "), mid, 184, 25, 1, { align: "center", max: w });
 }
 
 export function drawStats({ title, stats }) {
@@ -346,3 +361,37 @@ function drawRanked(s, b) {
 
 const CHARTS = { line: drawLine, bar: drawBars, stacked: drawStack, donut: drawDonut, ranked: drawRanked };
 export const drawChart = (s, b = FULL) => CHARTS[s.chart](s, b);
+
+const shortHour = (h) => `${((h + 11) % 12) + 1}${h < 12 ? "a" : "p"}`;
+
+/** Now on the left, the next twelve hours on the right, and the one thing that matters along the bottom. */
+export function drawWeather({ title, now, feels, high, low, sky, hours, headline }) {
+  text(title, LEFT, 26, 20, 1, { max: 200 });
+  text(`${now}°`, LEFT - 3, 104, 88, 2, { max: 210 });
+  text(`${sky}, feels ${feels}°`, LEFT, 138, 20, 2, { max: 212 });
+  text(`High ${high}°   Low ${low}°`, LEFT, 166, 19, 1, { max: 205 });
+
+  const [left, right, top, bottom] = [262, RIGHT - 14, 44, 100];
+  const temps = hours.map((h) => h.temp);
+  const [lo, hi] = [Math.min(...temps), Math.max(...temps)];
+  const step = (right - left) / (hours.length - 1);
+  const x = (i) => left + i * step;
+  const y = (t) => (hi > lo ? bottom - ((t - lo) / Math.max(hi - lo, 6)) * (bottom - top) : (top + bottom) / 2);
+  curve(hours.map((h, i) => [x(i), y(h.temp)]), 2, 3.5);
+  dot([x(0), y(temps[0])], 2);
+  const floor = 150;
+  hours.forEach((h, i) => {
+    const tall = (h.chance / 100) * 34;
+    if (tall >= 2 && i < hours.length - 1) block(x(i) + 1.5, floor - tall, step - 3, tall, h.chance >= 40 ? 2 : 1, 2);
+  });
+  line([[left, floor], [right, floor]], 0, 1.5);
+  hours.forEach((h, i) => {
+    if (i % 3) return;
+    const at = { align: "center" };
+    // Clear of the line where it slopes past the number
+    const beside = [hours[i - 1], hours[i + 1]].map((n) => (n ? (y(n.temp) + y(h.temp) * 0.4) / 1.4 : Infinity));
+    text(`${h.temp}°`, x(i), Math.min(y(h.temp), ...beside) - 12, 18, 1, at);
+    text(i ? shortHour(h.hour) : "Now", x(i), floor + 22, 17, 1, at);
+  });
+  text(headline, LEFT, 215, 27, 2, { max: RIGHT - LEFT });
+}
