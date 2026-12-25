@@ -1,14 +1,14 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createGlasses, localCommand, doingLabel, pcmToWav } from "./glasses.js";
+import { createGlasses, localCommand, doingLabel } from "./glasses.js";
+import { createSpeech, pcmToWav, hintFrom, tidyHeard } from "./speech.js";
 import { normalizeScreen, screenToText } from "./screens.js";
 import { readTasks, tidyEvents, createHome } from "./home.js";
 import { createEars } from "../glasses/ears.js";
-import { createTally } from "../glasses/voices.js";
 import { createLook } from "../glasses/look.js";
 import { createStill } from "../glasses/still.js";
 import { tidyForecast, headline } from "./weather.js";
@@ -722,19 +722,6 @@ test("weather: rain lands in the hour it falls, at the city's own time", () => {
   assert.throws(() => normalizeScreen({ kind: "weather", now: 4 }), /no forecast/);
 });
 
-test("voices: the time each voice was heard, and where the loud parts came from", () => {
-  const tally = createTally();
-  tally.add(100, true, "self", 3);
-  tally.add(100, true, "self", 3);
-  tally.add(100, false, "other", 90);
-  tally.add(100, true, "other", 90);
-  tally.add(100, true, undefined, null); // an older host sends no tags
-  assert.deepEqual(tally.counts(), {
-    voices: { self: { ms: 200, loudMs: 200 }, other: { ms: 200, loudMs: 100 }, unknown: { ms: 100, loudMs: 100 } },
-    directions: { "self 3": 200, "other 90": 100, "unknown none": 100 },
-  });
-});
-
 test("every file the lens app loads is one the server sends", () => {
   const read = (f) => readFileSync(new URL(f, import.meta.url), "utf-8");
   const served = /\["app", ([^\]]*)\]/.exec(read("./glasses.js"))[1];
@@ -743,4 +730,44 @@ test("every file the lens app loads is one the server sends", () => {
     for (const [, name] of read(`../glasses/${f}.js`).matchAll(/from "\.\/(\w+)\.js"/g)) if (!todo.includes(name)) todo.push(name);
   }
   assert.deepEqual(todo.slice(1).filter((f) => !served.includes(`"${f}"`)), []);
+});
+
+test("speech: the hint is the names in their titles, short; a hint read back isn't something they said", () => {
+  assert.equal(hintFrom(["Otis", "File the Acme papers with Sam Lee", "Otis"]), "Hey Atlas, this is about Otis, File, Acme, Sam Lee.");
+  assert.equal(hintFrom(["buy milk"]), "");
+  assert.ok(hintFrom(Array.from({ length: 200 }, (_, i) => `Meeting${i}`)).length < 540);
+  const hint = hintFrom(["Otis", "Acme", "Sam Lee", "Design Review", "Rivertown"]);
+  assert.equal(tidyHeard(" Otis, Acme, Sam Lee, Design Review, Rivertown.", hint), "");
+  assert.equal(tidyHeard("Design review", hint), "Design review");
+  for (const none of ["[BLANK_AUDIO] (wind)", ".", " you", "You."]) assert.equal(tidyHeard(none, hint), "");
+});
+
+test("speech: one server is kept loaded; until it's up, or if it dies, the command line does it; it ends with us", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "speech-"));
+  const script = (name, body) => (writeFileSync(join(dir, name), `#!${process.execPath}\n${body}`, { mode: 0o755 }), join(dir, name));
+  const command = script("cli", 'console.log("from the command line")');
+  const serverCommand = script("server", `
+    require("fs").appendFileSync(${JSON.stringify(join(dir, "pids"))}, process.pid + " ");
+    const port = process.argv[process.argv.indexOf("--port") + 1];
+    require("http").createServer((q, s) => { q.resume(); q.on("end", () => s.end('{"text":"from the server"}')); }).listen(port, "127.0.0.1");`);
+  const speech = createSpeech({ model: "m", command, serverCommand });
+  const pids = () => readFileSync(join(dir, "pids"), "utf8").trim().split(" ").map(Number);
+  const alive = (pid) => { try { return process.kill(pid, 0); } catch { return false; } };
+  const starting = speech.start();
+  assert.equal(await speech.transcribe(Buffer.alloc(3200)), "from the command line");
+  await starting;
+  assert.equal(await speech.transcribe(Buffer.alloc(3200)), "from the server");
+  assert.equal(pids().length, 1);
+  process.kill(pids()[0]);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await speech.transcribe(Buffer.alloc(3200)), "from the command line");
+  speech.stop();
+
+  const other = createSpeech({ model: "m", command, serverCommand });
+  await other.start();
+  const pid = pids().at(-1);
+  assert.ok(alive(pid));
+  other.stop();
+  for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(!alive(pid));
 });

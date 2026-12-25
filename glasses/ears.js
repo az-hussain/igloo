@@ -26,14 +26,11 @@ export function createEars({ quietMs = 10_000 } = {}) {
   let waitedMs = 0;
 
   let held = false;
-  let loud = false;
 
   const heardSpeech = () => speechMs >= MIN_SPEECH_MS;
 
   return {
     heardSpeech,
-    /** Whether the last audio was loud enough to be speech. */
-    loud: () => loud,
     audio: () => chunks,
     /** While held, no pause ends it. */
     hold: (on) => {
@@ -45,7 +42,7 @@ export function createEars({ quietMs = 10_000 } = {}) {
     hear(pcm) {
       const ms = pcm.byteLength / BYTES_PER_MS;
       const rms = level(pcm);
-      loud = rms > Math.max(MIN_LEVEL, noise * OVER_NOISE);
+      const loud = rms > Math.max(MIN_LEVEL, noise * OVER_NOISE);
       // Drop to a quieter background at once; creep up so steady noise stops counting as speech
       noise = rms < noise ? rms : noise + (rms - noise) * Math.min(1, ms / 5000);
       chunks.push(pcm);

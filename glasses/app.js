@@ -2,7 +2,6 @@ import { waitForEvenAppBridge, OsEventTypeList as Ev } from "@evenrealities/even
 import { recall, textPage, chatStart, chatScreen, strip, alertLines, takeovers, timerLabel, inMeeting, DEFAULT_STAY_S } from "./view.js";
 import { tiles, hasCorner, mirror, TILES, W, H } from "./draw.js";
 import { createEars } from "./ears.js";
-import { createTally } from "./voices.js";
 import { createLook } from "./look.js";
 import { createStill } from "./still.js";
 import { createWear } from "./wear.js";
@@ -473,8 +472,6 @@ let sending = 0; // sent the audio, not yet told what was said
 let misses = 0;
 const STRAY_MS = 1500; // audio this long after the mic went off means it didn't
 let offAt = 0;
-let strays = 0;
-let mic = null; // since when it's been on, and whose voices it's heard
 
 const working = () => hub.thinking || sending > 0;
 
@@ -487,7 +484,6 @@ function newEars(opts) {
 
 async function listen() {
   if (ears) return;
-  mic = { at: Date.now(), tally: createTally() };
   const mine = newEars();
   tail = false;
   waitingFor = 0;
@@ -504,7 +500,6 @@ async function micOff() {
   ears = null;
   local.listening = false;
   offAt = Date.now();
-  reportMic();
   await bridge.audioControl(false).catch(() => {});
 }
 
@@ -513,22 +508,7 @@ function strayAudio() {
   const now = Date.now();
   if (now - offAt < STRAY_MS) return;
   offAt = now;
-  strays++;
   bridge.audioControl(false).catch(() => {});
-}
-
-/** Once the mic's been off a moment: whose voices it heard, and the taps around it. Never the sound. */
-function reportMic() {
-  const was = mic;
-  const off = offAt;
-  mic = null;
-  if (!was) return;
-  setTimeout(() => {
-    const near = taps.filter((t) => t.at >= was.at - 1000).map((t) => [t.what, t.at - off]);
-    const body = JSON.stringify({ onMs: off - was.at, ...was.tally.counts(), taps: near, strays });
-    strays = 0;
-    call("/glasses/mic", { body }).catch(() => {});
-  }, 3000);
 }
 
 function startConversation() {
@@ -616,15 +596,11 @@ const TWICE_MS = 700;
 let tappedAt = 0;
 let doubledAt = 0;
 let micAtTap = 0; // when they last tapped with the mic on
-let taps = []; // the last few, for the mic report
 
 function gesture(type) {
   const now = Date.now();
-  const what = { [Ev.CLICK_EVENT]: "tap", [Ev.DOUBLE_CLICK_EVENT]: "double", [Ev.LONG_PRESS_EVENT]: "hold", [Ev.LONG_PRESS_RELEASE_EVENT]: "release" }[type];
-  if (!what) return type;
-  taps = [...taps.slice(-9), { what, at: now }];
-  if (what === "double") doubledAt = now;
-  if (what !== "tap") return type;
+  if (type === Ev.DOUBLE_CLICK_EVENT) doubledAt = now;
+  if (type !== Ev.CLICK_EVENT) return type;
   if (now - doubledAt < TWICE_MS) return null; // part of the double-tap just handled
   if (ears) micAtTap = now;
   const twice = now - tappedAt < TWICE_MS;
@@ -643,10 +619,8 @@ function doubleTap() {
 function onEvent(event) {
   if (event.audioEvent) {
     if (!ears) return strayAudio();
-    const { audioPcm, speakerRole, direction } = event.audioEvent;
     heardAt = Date.now();
-    const verdict = ears.hear(audioPcm);
-    mic?.tally.add(audioPcm.byteLength / 32, ears.loud(), speakerRole, direction);
+    const verdict = ears.hear(event.audioEvent.audioPcm);
     if (verdict === "done") sendUtterance(true);
     if (verdict === "quiet") tail ? endTail() : endConversation();
     return;

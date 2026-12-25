@@ -14,7 +14,6 @@
  */
 
 import { createServer } from "node:http";
-import { spawn } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync, rmSync, mkdtempSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -24,6 +23,7 @@ import { createHome } from "./home.js";
 import { createAlerts } from "./alerts.js";
 import { readCalendars, calendarText } from "./calendar.js";
 import { forecast } from "./weather.js";
+import { createSpeech, hintFrom } from "./speech.js";
 import { pageCount, homeView, countdown, chatStart, chatScreen } from "../glasses/view.js";
 
 const REPLY_DEADLINE_MS = 45_000; // Even waits at least 15s; its real limit is undocumented, hang-ups are logged
@@ -87,50 +87,6 @@ export function doingLabel(tool) {
 
 const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
-export function pcmToWav(pcm, rate = 16000) {
-  const h = Buffer.alloc(44);
-  h.write("RIFF", 0);
-  h.writeUInt32LE(36 + pcm.length, 4);
-  h.write("WAVEfmt ", 8);
-  h.writeUInt32LE(16, 16);
-  h.writeUInt16LE(1, 20);
-  h.writeUInt16LE(1, 22);
-  h.writeUInt32LE(rate, 24);
-  h.writeUInt32LE(rate * 2, 28);
-  h.writeUInt16LE(2, 32);
-  h.writeUInt16LE(16, 34);
-  h.write("data", 36);
-  h.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([h, pcm]);
-}
-
-function transcribe(pcm, config) {
-  return new Promise((ok, fail) => {
-    const dir = mkdtempSync(join(tmpdir(), "glasses-"));
-    const wav = join(dir, "say.wav");
-    const done = (fn, v) => {
-      rmSync(dir, { recursive: true, force: true });
-      fn(v);
-    };
-    writeFileSync(wav, pcmToWav(pcm));
-    const child = spawn(
-      config.whisperCommand || "whisper-cli",
-      ["-m", config.whisperModel, "-f", wav, "-nt", "-np"],
-      { stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 }
-    );
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (err += d));
-    child.on("error", (e) => done(fail, e));
-    child.on("close", (code) => {
-      if (code !== 0) return done(fail, new Error(err.trim().slice(-200) || `exit ${code}`));
-      // whisper emits markers such as [BLANK_AUDIO] or (wind) for non-speech
-      done(ok, out.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\s+/g, " ").trim());
-    });
-  });
-}
-
 function readBody(req, limit) {
   return new Promise((ok, fail) => {
     const chunks = [];
@@ -192,6 +148,10 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     onChange: () => bump({}),
     remind: (text) => config.remind !== false && textOwner(text),
   });
+
+  const speech = config.whisperModel ? createSpeech({ model: config.whisperModel, command: config.whisperCommand, log }) : null;
+  /** Names they may say: `names` in glasses.json, then their calendar and list. */
+  const hint = () => hintFrom([...(config.names ?? []), ...(home.get()?.events ?? []).map((e) => e.title), ...(home.get()?.tasks ?? [])]);
 
   const appOpen = () => waiters.size > 0 || Date.now() - lastPollAt < APP_ACTIVE_MS;
 
@@ -426,10 +386,10 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   async function audio(req, res) {
     const pcm = await readBody(req, MAX_AUDIO);
-    if (!config.whisperModel) return json(res, 501, { error: "Voice isn't set up on the Mac" });
+    if (!speech) return json(res, 501, { error: "Voice isn't set up on the Mac" });
     let text;
     try {
-      text = await transcribe(pcm, config);
+      text = await speech.transcribe(pcm, hint());
     } catch (e) {
       log(`GLASSES TRANSCRIBE ERROR: ${e.message}`);
       return json(res, 502, { error: "Couldn't transcribe that" });
@@ -468,7 +428,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   const APP_FILES = {
     "/app/": ["glasses/index.html", "text/html; charset=utf-8"],
-    ...Object.fromEntries(["app", "view", "draw", "ink", "charts", "ears", "voices", "look", "still", "wear"].map(
+    ...Object.fromEntries(["app", "view", "draw", "ink", "charts", "ears", "look", "still", "wear"].map(
       (f) => [`/app/${f}.js`, [`glasses/${f}.js`, "text/javascript; charset=utf-8"]]
     )),
     "/app/sdk.js": [
@@ -597,11 +557,6 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         if (igloo) appendFileSync(resolve(igloo, "daemon/battery.log"), JSON.stringify(entry) + "\n");
         return json(res, 200, { ok: true });
       }
-      case "POST /glasses/mic": {
-        const { onMs, voices, directions, taps, strays } = JSON.parse(await readBody(req, 4096));
-        log(`GLASSES MIC: ${JSON.stringify({ onMs, voices, directions, taps, strays })}`);
-        return json(res, 200, { ok: true });
-      }
       case "POST /glasses/look": {
         const seen = JSON.parse(await readBody(req, 1024));
         log(`GLASSES LOOK: ${JSON.stringify({ swing: Number(seen.swing), rest: (seen.rest || []).map(Number), at: (seen.at || []).map(Number) })}`);
@@ -621,7 +576,10 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
   server.on("error", (e) => log(`GLASSES SERVER ERROR: ${e.message}`));
 
   return {
-    listen: () => server.listen(config.port, "127.0.0.1", () => log(`GLASSES: listening on 127.0.0.1:${config.port}`)),
+    listen: () => {
+      speech?.start().catch((e) => log(`SPEECH SERVER ERROR: ${e.message}`));
+      server.listen(config.port, "127.0.0.1", () => log(`GLASSES: listening on 127.0.0.1:${config.port}`));
+    },
     server,
     openReviews,
     /** Recent glasses exchanges from the spare session, so "that thing I just said" works over iMessage too. */

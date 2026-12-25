@@ -56,16 +56,16 @@ talking after it sends and the rest joins the same request. Quiet, "that's all" 
 A circle on the lens always means the mic is on. Work longer than 15 seconds goes on with the lens
 dark, and the answer lights it.
 
-**Voices nearby**: the Even app tags mic audio as you, someone else or unsure. For now that's only counted:
-each time the mic goes off, a `GLASSES MIC` line in `listener.log` has the milliseconds of each, plus recent
-taps. No sound or words are in it.
-
 **iPhone Action button**: `igloo glasses --url` prints an address for a one-step Shortcut ("Get Contents
 of URL"). Press to talk, press again to send.
 
 **Voice inside the app** needs whisper.cpp and a model:
 
     igloo glasses --whisper-model <path to ggml model>
+
+`ggml-large-v3-turbo.bin` is a good one: about 2 GB of memory, kept loaded while the daemon runs. Names on
+their calendar and task list are given to it so it spells them right; add others as `"names": ["..."]` in
+`.claude/glasses.json`.
 
 A quick tunnel gets a new address each time it starts; use a named tunnel to keep one.
 
