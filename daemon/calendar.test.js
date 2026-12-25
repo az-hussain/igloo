@@ -69,3 +69,13 @@ test("only Google's private links are taken", () => {
   assert.equal(readLink(` ${links[0].url}\n`).email, "me@x.com");
   for (const bad of ["", "https://evil.com/calendar/ical/me/private-x/basic.ics", "https://calendar.google.com/calendar/ical/me%40x.com/public/basic.ics"]) assert.equal(readLink(bad), null);
 });
+
+test("a moved date belongs only to its own series", () => {
+  const event = (uid, day, more) =>
+    ["BEGIN:VEVENT", `UID:${uid}@google.com`, `SUMMARY:${uid}`, `DTSTART:${day}T150000Z`, `DTEND:${day}T160000Z`, more, "END:VEVENT"].join("\r\n");
+  const ics = ["BEGIN:VCALENDAR", "VERSION:2.0",
+    event("club", "20260105", "RRULE:FREQ=WEEKLY"), event("club", "20260114", "RECURRENCE-ID:20260112T150000Z"),
+    event("gym", "20260105", "RRULE:FREQ=WEEKLY"), "END:VCALENDAR", ""].join("\r\n");
+  const got = parseCalendar(ics, Date.UTC(2026, 0, 11), Date.UTC(2026, 0, 18)).map((e) => `${e.title} ${e.start.slice(0, 10)}`);
+  assert.deepEqual(got.sort(), ["club 2026-01-14", "gym 2026-01-12"]);
+});

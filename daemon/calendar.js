@@ -50,7 +50,8 @@ function trim(ics, from, to) {
 export function parseCalendar(ics, from, to, email = "") {
   const root = new ICAL.Component(ICAL.parse(trim(ics, from, to)));
   for (const zone of root.getAllSubcomponents("vtimezone")) ICAL.TimezoneService.register(zone);
-  const all = root.getAllSubcomponents("vevent").map((c) => new ICAL.Event(c));
+  // Without a list of its own, ical.js gives every series every other series' moved dates
+  const all = root.getAllSubcomponents("vevent").map((c) => new ICAL.Event(c, { exceptions: [] }));
   const series = new Map(all.filter((e) => !e.isRecurrenceException()).map((e) => [e.uid, e]));
   const alone = [];
   for (const e of all.filter((x) => x.isRecurrenceException())) series.get(e.uid)?.isRecurring() ? series.get(e.uid).relateException(e) : alone.push(e);
