@@ -14,7 +14,7 @@ import { createStill } from "../glasses/still.js";
 import { tidyForecast, headline } from "./weather.js";
 import { createAlerts } from "./alerts.js";
 import { createWear } from "../glasses/wear.js";
-import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown, stepOf, confirmPage, amount, shares, alertLines, timerLabel, takeovers, inMeeting, chatStart, chatScreen } from "../glasses/view.js";
+import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown, stepOf, confirmPage, amount, shares, alertLines, timerLabel, takeovers, setLoad, restLabel, inMeeting, chatStart, chatScreen } from "../glasses/view.js";
 
 const open = [];
 after(() => open.forEach((s) => { s.closeAllConnections(); s.close(); }));
@@ -770,4 +770,24 @@ test("speech: one server is kept loaded; until it's up, or if it dies, the comma
   other.stop();
   for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
   assert.ok(!alive(pid));
+});
+
+test("sets: a round to lift, rest that counts down once, and corrections that don't restart it", () => {
+  const superset = [{ name: "Incline press", weight: "40", reps: "8", last: "40 × 5, 5, 8" }, { name: "Pull-ups", reps: "8" }];
+  const raw = { kind: "sets", title: "Upper", exercises: superset, round: 2, rounds: 4, rest: 90, next: "Shoulder press + row" };
+  const now = 1_000_000;
+  const s = normalizeScreen(raw, null, now);
+  assert.equal(s.ongoing, true);
+  assert.match(screenToText(s), /Round 2 of 4, resting until .*\nIncline press: 40 × 8 \(last 40 × 5, 5, 8\)\nPull-ups: 8 reps\nNext: Shoulder press \+ row/);
+  assert.equal(restLabel(s, now), "Rest 1:30");
+  assert.equal(restLabel(s, now + 90_000), "Go");
+  assert.equal(restLabel(s, now + 121_000), "Round 2 of 4");
+  const { rest, ...fix } = raw;
+  assert.equal(normalizeScreen(fix, s, now + 5000).restUntil, s.restUntil);
+  assert.equal(normalizeScreen({ ...fix, round: 3 }, s, now + 5000).restUntil, null);
+  assert.equal(normalizeScreen({ ...raw, rest: 0 }, s, now).restUntil, null);
+  assert.equal(setLoad({ weight: "", reps: "60s" }), "60s");
+  const bad = (more, why) => assert.throws(() => normalizeScreen({ ...raw, ...more }), why);
+  bad({ round: 5 }, /round/); bad({ rounds: undefined }, /round/); bad({ rest: 9000 }, /rest/);
+  bad({ exercises: [...superset, superset[0]] }, /at most 2/); bad({ exercises: [{ name: "Row" }] }, /reps/);
 });

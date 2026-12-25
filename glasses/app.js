@@ -1,5 +1,5 @@
 import { waitForEvenAppBridge, OsEventTypeList as Ev } from "@evenrealities/even_hub_sdk";
-import { recall, textPage, chatStart, chatScreen, strip, alertLines, takeovers, timerLabel, inMeeting, DEFAULT_STAY_S } from "./view.js";
+import { recall, textPage, chatStart, chatScreen, strip, alertLines, takeovers, timerLabel, restLabel, inMeeting, DEFAULT_STAY_S } from "./view.js";
 import { tiles, hasCorner, mirror, TILES, W, H } from "./draw.js";
 import { createEars } from "./ears.js";
 import { createLook } from "./look.js";
@@ -220,6 +220,20 @@ function updateNeeds(now) {
   wake();
 }
 
+const REST_LATE_MS = 10_000;
+let restedFor = null; // the set screen whose rest already lit the lens
+/** Rest between sets is over: light the lens on the next set. */
+function updateRest(now) {
+  const { kind, id, restUntil } = hub.screen ?? {};
+  if (kind !== "sets" || !restUntil || now < restUntil || restedFor === id) return;
+  restedFor = id;
+  if (now - restUntil > REST_LATE_MS || local.listening || cover) return;
+  wake();
+  if (asleep) return; // not wearing them
+  showing = "screen";
+  draw();
+}
+
 let lastTick = Date.now();
 let lastLabel = "";
 function tick() {
@@ -228,6 +242,7 @@ function tick() {
   power(now, off);
   updateCover(now, off);
   updateNeeds(now);
+  updateRest(now);
   if (ears && now - heardAt > DEAD_MIC_MS) sendUtterance(); // the mic went silent on us
   if (busy()) noteAt = Math.max(noteAt, now - 5000); // don't pull a reply away mid-conversation
   const noteFor = hub.remark ? REMARK_MS : needsThem().length ? NOTE_OVER_ALERT_MS : hub.keep ? NOTE_KEPT_LIT_MS : Infinity;
@@ -247,7 +262,7 @@ function tick() {
   if (local.listening) awakeUntil = Math.max(awakeUntil, now + 10_000);
   if (workSince) awakeUntil = Math.max(awakeUntil, workSince + WORK_LIT_MS);
   if (now > awakeUntil && !hub.keep) return sleep();
-  const label = timerLabel(hub.alerts?.timers, now);
+  const label = timerLabel(hub.alerts?.timers, now) + (hub.screen?.kind === "sets" ? restLabel(hub.screen, now) : "");
   if (newMinute || working() || label !== lastLabel) draw();
   lastLabel = label;
 }

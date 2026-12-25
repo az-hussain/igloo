@@ -55,6 +55,17 @@ export function stepOf({ steps, page = 0 }) {
   return { at, of: steps.length, now: steps[at], next: steps[at + 1] ?? "" };
 }
 
+/** What to lift: "40 × 8", or "8 reps" with no weight. */
+export const setLoad = ({ weight, reps }) => (weight ? `${weight} × ${reps}` : /\d$/.test(reps) ? `${reps} reps` : reps);
+
+const GO_MS = 30_000;
+
+/** The corner of a set screen: rest left to the second, then "Go", then which round it is. */
+export function restLabel({ restUntil, round, rounds }, now) {
+  if (restUntil > now) return `Rest ${countdown(restUntil, now)}`;
+  return restUntil && now - restUntil < GO_MS ? "Go" : `Round ${round} of ${rounds}`;
+}
+
 function hardWrap(body, width) {
   const out = [];
   for (const para of body.split("\n")) {

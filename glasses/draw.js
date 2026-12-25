@@ -1,6 +1,6 @@
 /** Draws the picture screens on a canvas and cuts them into the tiles the lens accepts. */
 
-import { homeView, dayLine, agendaPage, stepOf, confirmPage, clock } from "./view.js";
+import { homeView, dayLine, agendaPage, stepOf, confirmPage, clock, setLoad, restLabel } from "./view.js";
 import { canvas, c, W, H, TONE, LEFT, RIGHT, text, line, block, wrap, fit } from "./ink.js";
 import { drawStat, drawStats, drawChart, drawGoal, drawWeather } from "./charts.js";
 
@@ -102,6 +102,23 @@ function drawSteps(s) {
   if (next) text(`Next: ${next}`, LEFT, 218, 19, 1, { max: 544, min: 19 });
 }
 
+function drawSets(s, now) {
+  text(s.title, LEFT, 26, 21, 1, { max: 330 });
+  const label = restLabel(s, now);
+  topRight(label, 21, label.startsWith("Round") ? 1 : 2);
+  const slot = (RIGHT - LEFT) / s.rounds;
+  for (let i = 0; i < s.rounds; i++) block(LEFT + i * slot, 42, slot - 6, 5, i < s.round - 1 ? 1 : i === s.round - 1 ? 2 : 0, 2);
+  const width = s.exercises.length > 1 ? MIDDLE - GUTTER - LEFT : RIGHT - LEFT;
+  if (s.exercises.length > 1) line([[MIDDLE, 66], [MIDDLE, 188]], 0, 1.5);
+  s.exercises.forEach((e, i) => {
+    const x = i ? MIDDLE + GUTTER : LEFT;
+    text(e.name, x, 84, 23, 1, { max: width, min: 18 });
+    text(setLoad(e), x - 1, 146, 58, 2, { max: width, min: 30 });
+    if (e.last) text(`Last ${e.last}`, x, 180, 20, 1, { max: width });
+  });
+  if (s.next) text(`Next: ${s.next}`, LEFT, 218, 19, 1, { max: 544, min: 17 });
+}
+
 function drawConfirm(s) {
   const { lines, big, page, pages } = confirmPage(s);
   const [size, step] = big ? [30, 38] : [23, 30];
@@ -123,11 +140,11 @@ function drawPair({ left, right }) {
 
 const DRAW = {
   stat: drawStat, stats: drawStats, chart: drawChart, goal: drawGoal, pair: drawPair,
-  agenda: drawAgenda, weather: drawWeather, steps: drawSteps, confirm: drawConfirm,
+  agenda: drawAgenda, weather: drawWeather, steps: drawSteps, sets: drawSets, confirm: drawConfirm,
 };
 
 /** Screens with room in the top right corner for a timer; on the rest it goes on the strip. */
-export const hasCorner = (showing, screen) => showing === "home" || ["steps", "agenda"].includes(screen?.kind);
+export const hasCorner = (showing, screen) => showing === "home" || ["steps", "agenda", "sets"].includes(screen?.kind);
 
 /** @returns four { key, png } tiles; the key says whether a tile changed */
 export async function tiles({ showing, screen, home, picture, alert, blink, timer }, now) {
@@ -137,7 +154,7 @@ export async function tiles({ showing, screen, home, picture, alert, blink, time
   if (alert) drawAlert(alert, now, blink);
   else if (showing === "home") drawHome(home, now);
   else if (screen.kind === "html") picture && c.drawImage(picture, 0, 0, W, H);
-  else if (screen.kind === "agenda") DRAW[screen.kind](screen, now);
+  else if (["agenda", "sets"].includes(screen.kind)) DRAW[screen.kind](screen, now);
   else DRAW[screen.kind](screen);
   if (timer && !alert) topRight(timer, 20, 2);
   const out = [];

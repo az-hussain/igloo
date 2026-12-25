@@ -5,11 +5,12 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import crypto from "node:crypto";
-import { amount, clock } from "../glasses/view.js";
+import { amount, clock, setLoad } from "../glasses/view.js";
 
 const MAX_ITEMS = 50;
 const MAX_POINTS = 40;
 const MAX_STAY_S = 3600;
+const MAX_REST_S = 600;
 const MAX_HTML = 40_000;
 const PICTURE = { width: 576, height: 228 };
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -104,6 +105,19 @@ const KINDS = {
     if (r.step !== undefined && !(Number.isInteger(r.step) && r.step >= 1 && r.step <= steps.length)) throw new Error(`step must be 1 to ${steps.length}`);
     return { steps, ...(r.step ? { page: r.step - 1 } : {}) };
   },
+  sets(r, now, same) {
+    const exercises = list(r.exercises, "exercises", 2).map((e, i) => ({
+      name: need(line(e?.name, 40), `name for exercise ${i + 1}`), weight: line(e.weight, 10),
+      reps: need(line(e.reps, 10), `reps for exercise ${i + 1}`), last: line(e.last, 40),
+    }));
+    const { round, rounds, rest } = r;
+    if (![round, rounds].every((n) => Number.isInteger(n) && n > 0 && n <= 20) || round > rounds) throw new Error("round and rounds must be whole numbers, e.g. round 2 of rounds 4");
+    if (rest !== undefined && !(finite(rest) && rest >= 0 && rest <= MAX_REST_S)) throw new Error(`rest must be 0 to ${MAX_REST_S} seconds`);
+    // Fixing a detail mid-rest doesn't restart the rest
+    const still = rest === undefined && same?.round === round && same.exercises[0].name === exercises[0].name;
+    const restUntil = rest ? now + rest * 1000 : still ? same.restUntil : null;
+    return { exercises, round, rounds, next: line(r.next, 80), restUntil };
+  },
   confirm(r) {
     const body = need(String(r.body ?? "").replace(/\r/g, "").replace(/[^\S\n]+/g, " ").trim(), "body");
     if (body.length > MAX_CONFIRM) throw new Error(`body is over ${MAX_CONFIRM} characters, too long to check on the lens`);
@@ -165,9 +179,9 @@ export function normalizeScreen(raw, previous = null, now = Date.now()) {
     kind,
     title,
     page: same?.page ?? 0,
-    ...KINDS[kind](raw, now),
+    ...KINDS[kind](raw, now, same),
     ...(stay === undefined ? {} : { stay: Math.min(MAX_STAY_S, Math.max(5, Number(stay))) }),
-    ongoing: Boolean(raw.ongoing ?? same?.ongoing ?? kind === "steps"),
+    ongoing: Boolean(raw.ongoing ?? same?.ongoing ?? ["steps", "sets"].includes(kind)),
   };
 }
 
@@ -192,6 +206,11 @@ const TEXT = {
   stats: (s) => s.stats.map((x) => [`${x.label}:`, x.value, x.detail && `(${x.detail})`].filter(Boolean).join(" ")),
   goal: (s) => [`${Math.round(s.percent)}%`, [s.value, s.unit].filter(Boolean).join(" "), s.detail],
   steps: (s) => s.steps.map((t, i) => `${i === (s.page || 0) ? "> " : ""}${i + 1}. ${t}`),
+  sets: (s) => [
+    `Round ${s.round} of ${s.rounds}${s.restUntil ? `, resting until ${new Date(s.restUntil).toLocaleTimeString("en-US")}` : ""}`,
+    ...s.exercises.map((e) => `${e.name}: ${setLoad(e)}${e.last ? ` (last ${e.last})` : ""}`),
+    s.next && `Next: ${s.next}`,
+  ],
   confirm: (s) => [s.body],
   pair: (s) => [screenToText(s.left), screenToText(s.right)],
   agenda: (s) => s.events.map((e) => `${clock(e.start)} ${e.title}`),

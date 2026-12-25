@@ -51,8 +51,8 @@ server.tool(
   "show",
   "Set the main screen on the user's glasses, replacing whatever is there. For things to look at and work with, not for one-sentence answers. You send data and it's drawn for you. To update a screen, call it again with the full new content and the same title and kind.",
   {
-    kind: z.enum(["text", "list", "stat", "stats", "chart", "goal", "pair", "agenda", "timer", "weather", "steps", "confirm", "html"]).describe(
-      "text: body. list: items. stat: one big value, with unit and detail. stats: two to four values. chart: points, plus an optional headline value. goal: a ring showing percent done. pair: two of stat, chart and goal side by side, when seeing them together matters. steps: instructions, one big step at a time. confirm: something waiting for their yes before you do it. agenda: events, drawn as a timeline with names. timer: counts down minutes in the corner, without replacing the screen, and lights the lens when done. weather: now and the next 12 hours for place; the forecast is looked up for you and comes back with the result, so don't search first. html: anything the others can't do."
+    kind: z.enum(["text", "list", "stat", "stats", "chart", "goal", "pair", "agenda", "timer", "weather", "steps", "sets", "confirm", "html"]).describe(
+      "text: body. list: items. stat: one big value, with unit and detail. stats: two to four values. chart: points, plus an optional headline value. goal: a ring showing percent done. pair: two of stat, chart and goal side by side, when seeing them together matters. steps: instructions, one big step at a time. sets: a workout, one round at a time: one exercise or a superset of two, what to lift, last time's numbers and the rest between rounds. confirm: something waiting for their yes before you do it. agenda: events, drawn as a timeline with names. timer: counts down minutes in the corner, without replacing the screen, and lights the lens when done. weather: now and the next 12 hours for place; the forecast is looked up for you and comes back with the result, so don't search first. html: anything the others can't do."
     ),
     title: z.string().describe("Short heading, e.g. 'Today'"),
     body: z.string().optional().describe("text: plain text. confirm: exactly what will happen, or every word of the message"),
@@ -72,6 +72,16 @@ server.tool(
     right: half.describe("pair: right half"),
     steps: z.array(z.string()).optional().describe("steps: one instruction each, ideally under 60 characters. They say 'next' and 'back'"),
     step: z.number().int().optional().describe("steps: which to show, from 1. Leave out to stay where they are"),
+    exercises: z.array(z.object({
+      name: z.string().describe("Short, e.g. 'Incline press'"),
+      weight: z.string().optional().describe("e.g. '40'; leave out for bodyweight"),
+      reps: z.string().describe("The target, e.g. '8' or '60s'"),
+      last: z.string().optional().describe("What they did last time, e.g. '40 × 8, 8, 7'"),
+    })).optional().describe("sets: one, or two done back to back"),
+    round: z.number().int().optional().describe("sets: the round they're about to do, from 1"),
+    rounds: z.number().int().optional().describe("sets: rounds in all"),
+    rest: z.number().optional().describe("sets: seconds of rest before this round. Counts down on the screen and lights the lens when it's over, so don't start a timer too. Leave it out when only fixing a detail"),
+    next: z.string().optional().describe("sets: what comes after this, e.g. 'Shoulder press + row'"),
     events: z
       .array(z.object({ title: z.string(), start: z.string().describe("HH:MM (24-hour) for today; ISO with the date for any other day"), end: z.string().optional() }))
       .optional()

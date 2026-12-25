@@ -34,6 +34,9 @@ leaves the screen up; otherwise it puts the lens to sleep. Swipe turns pages.
 
 If the app doesn't confirm a takeover within 10 seconds, the owner gets a text (`"remind": false` turns that off).
 
+**Workouts** use the `sets` screen: one round of one or two exercises, last time's numbers and the rest between.
+The lens lights when rest is over. The agent logs each set with `igloo workouts`, in `memory/<owner>/workouts.csv`.
+
 **Coding agents** raise alerts through `scripts/glasses-alert.js`, a Claude Code hook. It reads
 `~/.config/igloo-glasses.json` (`{ "url": "http://127.0.0.1:8790", "token": <alertToken> }`).
 
