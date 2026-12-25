@@ -21,7 +21,8 @@ for other calendars and as a fallback. No Claude involved. For tasks, set
 heading counts, top task first.
 
 **Touch**: tap to talk, tap again to send. A tap also clears a meeting or timer covering the lens.
-Hold to talk with pauses as long as you like. Double-tap always puts the lens to sleep. Swipe turns pages.
+Hold to talk with pauses as long as you like. Double-tap while it's listening stops that and
+leaves the screen up; otherwise it puts the lens to sleep. Swipe turns pages.
 
 **Alerts** follow fixed rules, no Claude involved, and are kept in `daemon/glasses-alerts.json`:
 
@@ -54,6 +55,10 @@ A reply goes once it's been seen and the lens goes dark.
 talking after it sends and the rest joins the same request. Quiet, "that's all" or a double-tap ends it.
 A circle on the lens always means the mic is on. Work longer than 15 seconds goes on with the lens
 dark, and the answer lights it.
+
+**Voices nearby**: the Even app tags mic audio as you, someone else or unsure. For now that's only counted:
+each time the mic goes off, a `GLASSES MIC` line in `listener.log` has the milliseconds of each, plus recent
+taps. No sound or words are in it.
 
 **iPhone Action button**: `igloo glasses --url` prints an address for a one-step Shortcut ("Get Contents
 of URL"). Press to talk, press again to send.

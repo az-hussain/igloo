@@ -468,7 +468,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   const APP_FILES = {
     "/app/": ["glasses/index.html", "text/html; charset=utf-8"],
-    ...Object.fromEntries(["app", "view", "draw", "ink", "charts", "ears", "look", "still", "wear"].map(
+    ...Object.fromEntries(["app", "view", "draw", "ink", "charts", "ears", "voices", "look", "still", "wear"].map(
       (f) => [`/app/${f}.js`, [`glasses/${f}.js`, "text/javascript; charset=utf-8"]]
     )),
     "/app/sdk.js": [
@@ -595,6 +595,11 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         entry.reads = Math.round(Number(b.used?.reads) || 0);
         for (const k of ["all", "lit", "mic", "tilt"]) entry[`${k}S`] = Math.round(Number(b.used?.[k]) || 0);
         if (igloo) appendFileSync(resolve(igloo, "daemon/battery.log"), JSON.stringify(entry) + "\n");
+        return json(res, 200, { ok: true });
+      }
+      case "POST /glasses/mic": {
+        const { onMs, voices, directions, taps, strays } = JSON.parse(await readBody(req, 4096));
+        log(`GLASSES MIC: ${JSON.stringify({ onMs, voices, directions, taps, strays })}`);
         return json(res, 200, { ok: true });
       }
       case "POST /glasses/look": {

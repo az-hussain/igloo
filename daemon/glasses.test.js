@@ -8,6 +8,7 @@ import { createGlasses, localCommand, doingLabel, pcmToWav } from "./glasses.js"
 import { normalizeScreen, screenToText } from "./screens.js";
 import { readTasks, tidyEvents, createHome } from "./home.js";
 import { createEars } from "../glasses/ears.js";
+import { createTally } from "../glasses/voices.js";
 import { createLook } from "../glasses/look.js";
 import { createStill } from "../glasses/still.js";
 import { tidyForecast, headline } from "./weather.js";
@@ -719,4 +720,27 @@ test("weather: rain lands in the hour it falls, at the city's own time", () => {
   assert.equal(headline(h([80, 80], true), 5, "mph"), "Snow for the next 12 hours");
   assert.equal(headline(h([10, 0]), 25, "mph"), "Dry, but windy: 25 mph");
   assert.throws(() => normalizeScreen({ kind: "weather", now: 4 }), /no forecast/);
+});
+
+test("voices: the time each voice was heard, and where the loud parts came from", () => {
+  const tally = createTally();
+  tally.add(100, true, "self", 3);
+  tally.add(100, true, "self", 3);
+  tally.add(100, false, "other", 90);
+  tally.add(100, true, "other", 90);
+  tally.add(100, true, undefined, null); // an older host sends no tags
+  assert.deepEqual(tally.counts(), {
+    voices: { self: { ms: 200, loudMs: 200 }, other: { ms: 200, loudMs: 100 }, unknown: { ms: 100, loudMs: 100 } },
+    directions: { "self 3": 200, "other 90": 100, "unknown none": 100 },
+  });
+});
+
+test("every file the lens app loads is one the server sends", () => {
+  const read = (f) => readFileSync(new URL(f, import.meta.url), "utf-8");
+  const served = /\["app", ([^\]]*)\]/.exec(read("./glasses.js"))[1];
+  const todo = ["app"];
+  for (const f of todo) {
+    for (const [, name] of read(`../glasses/${f}.js`).matchAll(/from "\.\/(\w+)\.js"/g)) if (!todo.includes(name)) todo.push(name);
+  }
+  assert.deepEqual(todo.slice(1).filter((f) => !served.includes(`"${f}"`)), []);
 });
