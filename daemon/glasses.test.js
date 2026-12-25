@@ -13,7 +13,7 @@ import { createStill } from "../glasses/still.js";
 import { tidyForecast, headline } from "./weather.js";
 import { createAlerts } from "./alerts.js";
 import { createWear } from "../glasses/wear.js";
-import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown, stepOf, confirmPage, amount, shares, alertLines, timerLabel, takeovers, inMeeting } from "../glasses/view.js";
+import { recall, textPage, pageCount, agendaPage, strip, homeView, headsUp, dayLine, span, countdown, stepOf, confirmPage, amount, shares, alertLines, timerLabel, takeovers, inMeeting, chatStart, chatScreen } from "../glasses/view.js";
 
 const open = [];
 after(() => open.forEach((s) => { s.closeAllConnections(); s.close(); }));
@@ -140,18 +140,59 @@ test("a waiting poll wakes when the screen changes", async () => {
   assert.equal((await waiting).data.screen.title, "Today");
 });
 
-test("a short reply keeps the list up; a long one replaces it", async () => {
-  let reply = "Nope, all set.";
-  const api = await hub(async () => reply);
-  await api("/glasses/screen", LIST, "agent");
-  await api("/glasses/say", { text: "anything else?" });
+test("a reply of any length sits under the screen; more scrolls on through both, back returns", async () => {
+  const long = Array.from({ length: 90 }, (_, i) => `word${i}`).join(" ");
+  const api = await hub(async (_p, api) => (await api("/glasses/screen", { title: "Ten", items: Array.from({ length: 10 }, (_, i) => ({ id: `${i}`, text: `Item ${i}` })) }, "agent"), long));
+  const now = async () => (await api("/glasses/state?rev=0")).data;
+  const after = async (text) => (await api("/glasses/say", { text }), now());
+  await api("/glasses/say", { text: "go" });
   let s = await settled(api);
-  assert.equal(s.screen.title, "Today");
-  assert.equal(s.note, reply);
-  reply = "x".repeat(120);
-  await api("/glasses/say", { text: "tell me about it" });
-  s = await settled(api);
-  assert.equal(s.screen.body, reply);
+  assert.equal(s.note, long, "nothing is lost");
+  assert.equal(s.screen.title, "Ten");
+  s = await after("more");
+  assert.deepEqual([s.screen.page, s.chat, s.note], [1, null, long], "the rest of the screen first");
+  s = await after("more");
+  const { words, rest } = chatStart(long);
+  assert.ok(words.endsWith(" ... more"));
+  assert.equal(`${words.replace(" ... more", "")} ${rest}`.replace(/\s+/g, " "), long, "it carries on exactly where it was cut");
+  assert.deepEqual([s.chat.text, s.chat.page], [rest, 0]);
+  let seen = "";
+  for (let page = 0; page < pageCount(chatScreen(s.chat)); page++) seen += ` ${textPage(chatScreen({ ...s.chat, page })).body}`;
+  assert.equal(seen.replace(/\s+/g, " ").trim(), rest);
+  for (let i = 0; i < 9; i++) s = await after("more");
+  assert.equal(s.chat.page, pageCount(chatScreen(s.chat)) - 1, "stops at the end");
+  for (let i = 0; i < pageCount(chatScreen(s.chat)); i++) await after("back");
+  s = await now();
+  assert.deepEqual([s.chat, s.screen.page], [null, 1]);
+  s = await after("What did you say?");
+  assert.deepEqual([s.chat.text, s.chat.page], [long, 0], "from the beginning");
+  await api("/glasses/screen", LIST, "agent");
+  assert.equal((await now()).chat, null);
+  assert.equal((await after("chat")).chat.text, long, "even once it's gone from the bottom");
+});
+
+test("only the bare word opens the chat", () => {
+  for (const t of ["Chat.", "chat", "what did you say?", "show me the chat"]) assert.equal(localCommand(t), "chat", t);
+  for (const t of ["chat with Sam tomorrow", "what did you say to Sam", "reply yes"]) assert.equal(localCommand(t), null, t);
+});
+
+test("words carried on after a pause join the message", async () => {
+  const api = await hub(async () => (await new Promise((r) => setTimeout(r, 60)), "ok"));
+  assert.equal(strip({ thinking: true, heard: "one two" }).words, '"one two"');
+  const long = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
+  const { words } = strip({ thinking: true, heard: long });
+  assert.ok(words.startsWith("...") && words.endsWith('word39"'), "follows the end");
+  assert.equal(words.split("\n").length, 2);
+  assert.equal(strip({ thinking: true, heard: long, doing: "Checking your email" }).words.split("\n")[1], "Checking your email");
+});
+
+test("chat lines never overflow, whatever is said", () => {
+  for (const t of ["x".repeat(300), "Hi.\n\nTwo\nThree\nFour", "a ".repeat(200), `https://${"y".repeat(90)} ok`, "Exactly " + "z".repeat(39)]) {
+    const { words, rest } = chatStart(t);
+    assert.ok(words.split("\n").length <= 2 && words.split("\n").every((l) => l.length <= 48), t);
+    assert.equal((words.replace(/ \.\.\. more$/, "") + rest).replace(/\s/g, ""), t.replace(/\s/g, ""));
+  }
+  assert.deepEqual(chatStart("Two left."), { words: "Two left.", rest: "" });
 });
 
 test("the agent can go home and leave an alert, the phone can't", async () => {
@@ -206,7 +247,7 @@ test("lists and long text page, and numbers carry on", () => {
   const words = "lorem ipsum ".repeat(60).trim();
   const text = { kind: "text", title: "", body: words };
   const all = Array.from({ length: pageCount(text) }, (_, page) => textPage({ ...text, page }).body);
-  assert.equal(all.join(" "), words);
+  assert.equal(all.join(" ").replace(/\s+/g, " "), words);
 });
 
 const day = new Date(2026, 11, 23).getTime();
@@ -354,7 +395,7 @@ test("the strip's mark appears only when there's something to say", () => {
 });
 
 test("the last reply stays visible while listening", () => {
-  assert.equal(strip({ note: "Added.", listening: true }).words, "Listening\nAdded.");
+  assert.equal(strip({ note: "Added.", listening: true }).words, "Added.");
   assert.equal(strip({ listening: true }).words, "Listening");
 });
 

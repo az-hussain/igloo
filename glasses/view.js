@@ -1,9 +1,9 @@
 /** Pure view logic: data in, what to show out. No SDK, canvas or timers, so it runs in tests and on the Mac. */
 
 export const PAGE_ITEMS = 6;
-const PAGE_CHARS = 230;
+const PAGE_LINES = 6;
 const LINE = 46;
-const STRIP = 110; // two lines beside the mark
+const CHAT_LINE = 48; // two of these fit beside the mark
 const RECALL_MS = 5 * 60_000; // a finished-with screen still comes back for this long
 const IN_USE_MS = 2 * 60 * 60_000; // an in-progress screen is dropped after this long untouched
 export const DEFAULT_STAY_S = 20;
@@ -25,12 +25,14 @@ export function recall({ screen, keep, usedAt, sleptAt, now }) {
 // ── Text and lists ──────────────────────────────────────────────────────────
 
 function chunks(body) {
-  const out = [""];
-  for (const word of body.split(/(?<=\s)/)) {
-    if ((out.at(-1) + word).length > PAGE_CHARS && out.at(-1)) out.push("");
-    out[out.length - 1] += word;
+  const lines = hardWrap(body.trim(), LINE);
+  const out = [];
+  for (let i = 0; i < lines.length; ) {
+    while (lines[i] === "") i++; // no page starts blank
+    out.push(lines.slice(i, i + PAGE_LINES).join("\n").trimEnd());
+    i += PAGE_LINES;
   }
-  return out.map((c) => c.trim());
+  return out.filter(Boolean).length ? out.filter(Boolean) : [""];
 }
 
 const AGENDA_ROWS = 4;
@@ -151,7 +153,45 @@ export function textPage(screen) {
   return { title: [clip(screen.title, 44), count, more].filter(Boolean).join("   ") || " ", body: body || " " };
 }
 
-// ── The conversation strip ──────────────────────────────────────────────────
+// ── Chat: the two lines at the bottom ───────────────────────────────────────
+
+const MORE = " ... more";
+
+const PIECE = new RegExp(`\\S{1,${CHAT_LINE - MORE.length}}`, "g"); // words, with endless ones broken up
+
+/** Words into lines no longer than `limits`. @returns the lines, and where the text that didn't fit starts */
+function fill(text, limits) {
+  const lines = [];
+  let end = 0;
+  for (const { 0: word, index } of text.matchAll(PIECE)) {
+    const joined = lines.length ? lines.at(-1) + (index === end ? "" : " ") + word : word;
+    if (lines.length && joined.length <= limits[lines.length - 1] && !text.slice(end, index).includes("\n")) lines[lines.length - 1] = joined;
+    else if (lines.length === limits.length) return { lines, rest: index };
+    else lines.push(word);
+    end = index + word.length;
+  }
+  return { lines, rest: text.length };
+}
+
+/** The start of a reply. If it doesn't fit it ends in "more", and `rest` is what's left to scroll to. */
+export function chatStart(text) {
+  const all = fill(text, [CHAT_LINE, CHAT_LINE]);
+  if (all.rest === text.length) return { words: all.lines.join("\n"), rest: "" };
+  const { lines, rest } = fill(text, [CHAT_LINE, CHAT_LINE - MORE.length]);
+  return { words: lines.join("\n") + MORE, rest: text.slice(rest).trim() };
+}
+
+/** The end of what they're saying, so new words are always in view. */
+function chatEnd(text, count) {
+  const words = text.trim().split(/\s+/);
+  for (let from = 0; ; from++) {
+    const lines = hardWrap(`${from ? "..." : '"'}${words.slice(from).join(" ")}"`, CHAT_LINE);
+    if (lines.length <= count || from === words.length - 1) return lines.slice(-count).join("\n");
+  }
+}
+
+/** A reply scrolled down to, in place of whatever was above it. */
+export const chatScreen = ({ text, page }) => ({ kind: "text", title: "Atlas", body: text, page });
 
 const DOTS = [".", "..", "..."];
 
@@ -180,14 +220,16 @@ export function alertLines({ waiting = [], reviews = [] } = {}) {
 }
 
 /**
- * Bottom lines. A circle only ever means the mic is on.
+ * Bottom lines. A circle beside them only ever means the mic is on.
  * @param alerts from alertLines, or null to leave them out
  */
 export function strip({ note, heard, doing, thinking, listening, held, offline, alerts, timer }, frame = 0) {
-  if (listening) return { mark: "●", words: [held ? "Listening until you let go" : "Listening", heard ? `"${line(heard)}"` : note && line(note)].filter(Boolean).join("\n") };
-  if (thinking) return { mark: DOTS[frame % 3], words: [heard && clip(`"${heard}"`, 50), doing].filter(Boolean).join("\n") || "Working on it" };
+  const said = heard && [chatEnd(heard, doing ? 1 : 2), doing].filter(Boolean).join("\n");
+  const reply = note && chatStart(note).words;
+  if (listening) return { mark: "●", words: said || reply || (held ? "Listening until you let go" : "Listening") };
+  if (thinking) return { mark: DOTS[frame % 3], words: said || doing || "Working on it" };
   if (offline) return { mark: " ", words: "Reconnecting" };
-  if (note) return { mark: " ", words: clip(note, STRIP) };
+  if (reply) return { mark: " ", words: reply };
   if (alerts?.words) return { mark: alerts.needs ? "!" : " ", words: alerts.words };
   return { mark: " ", words: timer || " " };
 }

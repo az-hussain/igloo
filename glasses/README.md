@@ -44,6 +44,11 @@ marked it `ongoing`; after that, home.
 **Handled without the agent**: "go home", "hide this", "keep this up", "more", "back",
 "show alerts", "clear 2", "clear all", "what did I miss", "stop the timer", "show the review".
 
+**Chat** is the two lines at the bottom: the end of what you're saying, then his reply. It never covers home
+or a screen. A reply that doesn't fit ends in "more": swipe down or say "more" to go through the rest of the
+screen, then the rest of the reply. "Back" goes up again. "Chat" opens the last reply from the start, any time.
+A reply goes once it's been seen and the lens goes dark.
+
 **Conversation**: it sends after a 1.5 second pause, answers, then listens again for 10 seconds. Keep
 talking after it sends and the rest joins the same request. Quiet, "that's all" or a double-tap ends it.
 A circle on the lens always means the mic is on. Work longer than 15 seconds goes on with the lens

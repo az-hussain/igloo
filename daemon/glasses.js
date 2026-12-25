@@ -23,14 +23,13 @@ import { normalizeScreen, screenToText, renderHtml } from "./screens.js";
 import { createHome } from "./home.js";
 import { createAlerts } from "./alerts.js";
 import { forecast } from "./weather.js";
-import { pageCount, homeView, countdown } from "../glasses/view.js";
+import { pageCount, homeView, countdown, chatStart, chatScreen } from "../glasses/view.js";
 
 const REPLY_DEADLINE_MS = 45_000; // Even waits at least 15s; its real limit is undocumented, hang-ups are logged
 const LONG_POLL_MS = 25_000;
 const APP_ACTIVE_MS = 40_000; // app polled this recently => the lens will show late results
 const MAX_JSON = 64 * 1024;
 const MAX_AUDIO = 4 * 1024 * 1024 + 64 * 1024; // ~2 min of 16kHz s16le mono
-const NOTE_MAX = 110; // two footer lines on the lens
 const GOODBYE = /^(ok(ay)?|alright|no)?\s*(that'?s (all|it)( for now)?|stop( listening)?|never ?mind|(thanks|thank you)( atlas)?|(good)?bye)$/;
 const RECENT_TURN_MS = 2 * 60 * 60 * 1000;
 
@@ -64,6 +63,7 @@ export function localCommand(text) {
   if (/^(keep|leave) (this|that|it|the screen) (up|on|open)$|^stay (awake|on|up)$/.test(t)) return "keep";
   const tilt = /^(?:turn |switch )?(on |off )?(?:the )?(?:tilt|head tilt|look up)(?: wake| detection)?( on| off)?$/.exec(t);
   if (tilt && Boolean(tilt[1]) !== Boolean(tilt[2])) return `tilt ${(tilt[1] || tilt[2]).trim()}`;
+  if (/^(show |open |read )?(me )?(the |your |my )?(chat|chad|(last )?reply)$|^what did you( just)? say$/.test(t)) return "chat";
   if (/^(show )?(me )?more$|^next( page| step| one)?$/.test(t)) return "next";
   if (/^(go )?back$|^(go )?(back|previous)( a| one)?( page| step)?$/.test(t)) return "back";
   return null;
@@ -164,7 +164,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
   const state = {
     rev: Date.now(), done: Date.now(), pending: 0,
     screen: null, screenAt: 0, keep: false, hides: 0,
-    note: "", noteId: Date.now(), heard: "", doing: "", tilt: true, presses: 0, pressedAt: 0,
+    note: "", noteId: Date.now(), reply: "", chat: null, heard: "", doing: "", tilt: true, presses: 0, pressedAt: 0,
   };
   const pictures = new Map(); // screen id -> PNG, for HTML screens
   let issued = state.done; // turn ids; time-based for the same reason
@@ -194,7 +194,10 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   const appOpen = () => waiters.size > 0 || Date.now() - lastPollAt < APP_ACTIVE_MS;
 
-  const say = (note) => bump({ note, noteId: state.noteId + 1 });
+  const say = (note) => bump({ note, noteId: state.noteId + 1, chat: null });
+  /** Something they'd want to read in full, or come back to; kept until the next one. */
+  const answer = (reply) => (bump({ reply }), say(reply));
+  const openChat = (text) => bump({ chat: { id: crypto.randomUUID(), text, page: 0 } });
 
   async function setScreen(raw) {
     if (raw.kind === "timer") {
@@ -209,13 +212,13 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       pictures.clear();
       pictures.set(screen.id, png);
     }
-    bump({ screen, screenAt: Date.now(), keep: raw.keep ?? (state.keep && state.screen?.title === screen.title), note: "" });
+    bump({ screen, screenAt: Date.now(), keep: raw.keep ?? (state.keep && state.screen?.title === screen.title), note: "", chat: null });
     return screen;
   }
 
-  const clearScreen = () => bump({ screen: null, keep: false });
+  const clearScreen = () => bump({ screen: null, keep: false, chat: null });
 
-  const showLocal = (raw) => bump({ screen: normalizeScreen(raw), screenAt: Date.now(), keep: false, note: "" });
+  const showLocal = (raw) => bump({ screen: normalizeScreen(raw), screenAt: Date.now(), keep: false, note: "", chat: null });
 
   /** The list to number and clear from. @returns what to say if there's nothing to list */
   function showAlerts(all) {
@@ -226,8 +229,36 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     return items.length ? "" : all ? "Nothing in the last day." : "No alerts waiting.";
   }
 
+  /**
+   * Down through the screen's pages, then the rest of the reply; back up the same way.
+   * @param chat "open", "cut" or "none": what the lens has of the last reply, if the app told us
+   */
+  function scroll(down, showing, chat = state.chat ? "open" : chatStart(state.note).rest ? "cut" : "none") {
+    if (chat === "open" && state.chat) {
+      const page = state.chat.page + (down ? 1 : -1);
+      const pages = pageCount(chatScreen(state.chat));
+      if (page < 0) bump({ chat: null });
+      else if (page < pages) bump({ chat: { ...state.chat, page } });
+      return state.chat ? `Page ${state.chat.page + 1} of ${pages}.` : "Back.";
+    }
+    const pages = showing === "home" ? 1 : pageCount(state.screen);
+    const was = Math.min(state.screen?.page || 0, pages - 1);
+    const page = was + (down ? 1 : -1);
+    const steps = pages > 1 && state.screen.kind === "steps";
+    if (page >= 0 && page < pages) {
+      // His reply stays under the screen; a passing remark doesn't
+      bump({ screen: { ...state.screen, page }, chat: null, ...(state.note === state.reply ? {} : { note: "" }) });
+      return steps ? `Step ${page + 1} of ${pages}: ${state.screen.steps[page]}` : `Page ${page + 1} of ${pages}.`;
+    }
+    if (down && chat === "cut") return openChat(chatStart(state.note).rest), "The rest of the reply.";
+    if (pages < 2) return null;
+    if (!steps) return `Page ${was + 1} of ${pages}.`;
+    const words = down ? "That was the last step." : "That's the first step.";
+    return say(words), words;
+  }
+
   /** @returns what to tell them, or null if this one is for the agent */
-  function obey(text, showing = "home") {
+  function obey(text, showing, chat) {
     let command = localCommand(text);
     if (command === "alerts" || command === "missed") {
       const none = showAlerts(command === "missed");
@@ -235,10 +266,10 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       return none || screenToText(state.screen);
     }
     if (command?.startsWith("clear")) {
-      const listed = ["Alerts", "Last 24 hours"].includes(state.screen?.title) && showing !== "home" && state.screen.title;
+      const listed = ["Alerts", "Last 24 hours"].includes(state.screen?.title) && showing === "screen" && state.screen.title;
       const open = alerts.waiting();
       const which = command.slice(6);
-      const hit = which === "all" ? open : which ? open.slice(which - 1, which) : listed || showing === "home" || !state.screen ? open.slice(0, 1) : [];
+      const hit = which === "all" ? open : which ? open.slice(which - 1, which) : listed || showing !== "screen" || !state.screen ? open.slice(0, 1) : [];
       if (hit.length) {
         alerts.clear((a) => hit.includes(a));
         if (listed && showAlerts(listed !== "Alerts")) clearScreen();
@@ -260,25 +291,19 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       showLocal({ kind: "review", stay: 60, ...review });
       return screenToText(state.screen);
     }
+    if (command === "chat") {
+      if (!state.reply) return say("Nothing yet."), "Nothing yet.";
+      return openChat(state.reply), state.reply;
+    }
     if (command === "home") return clearScreen(), say(""), "Home.";
-    if (command === "hide") return bump({ screen: null, keep: false, note: "", hides: state.hides + 1 }), "Hidden.";
+    if (command === "hide") return bump({ screen: null, keep: false, note: "", chat: null, hides: state.hides + 1 }), "Hidden.";
     if (command === "keep") return bump({ keep: true }), say("Staying up."), "Staying up.";
     if (command?.startsWith("tilt")) {
       const on = command === "tilt on";
       const words = on ? "Look up is on." : "Look up is off. Tap to wake.";
       return bump({ tilt: on }), say(words), words;
     }
-    const pages = pageCount(state.screen);
-    if (!command || pages < 2) return null;
-    const was = Math.min(state.screen.page || 0, pages - 1);
-    const page = Math.max(0, Math.min(pages - 1, was + (command === "next" ? 1 : -1)));
-    const steps = state.screen.kind === "steps";
-    if (steps && page === was) {
-      const words = command === "next" ? "That was the last step." : "That's the first step.";
-      return say(words), words;
-    }
-    bump({ screen: { ...state.screen, page }, note: "" });
-    return steps ? `Step ${page + 1} of ${pages}: ${state.screen.steps[page]}` : `Page ${page + 1} of ${pages}.`;
+    return command === "next" || command === "back" ? scroll(command === "next", showing, chat) : null;
   }
 
   function onTheLens(showing) {
@@ -305,7 +330,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
   }
 
   async function ask(text, { showing = "", source, turn = ++issued, more = false }) {
-    bump({ pending: state.pending + 1, note: "", heard: text, doing: "" });
+    bump({ pending: state.pending + 1, note: "", chat: null, heard: more ? `${state.heard} ${text}` : text, doing: "" });
     const before = state.screen;
     try {
       const texts = await recentTexts().catch(() => "");
@@ -326,17 +351,17 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         "",
         "This came from their glasses, NOT iMessage: do not reply with the imsg tool. The lens has two places, visible together:",
         "- MAIN SCREEN, set with mcp__glasses__show: something to look at or work with. Pick the kind that fits: list, stat (one big number), stats (two to four), chart (line, bar, stacked, donut, ranked; line and bar can compare a few series), goal (progress), weather (give the city; the forecast is looked up for you), pair (two of those side by side), agenda, steps (instructions, one at a time), text. timer runs small in the corner and takes over when it's done, so it never replaces the screen. You send the data; it's drawn for you. Use html only when none of them can do it.",
-        "- REPLY LINE, your final output: you talking to them, under the main screen. It's for what you did, an answer, or a question back.",
+        "- CHAT, your final output: you talking to them, in two lines under the main screen, with the rest a scroll away. It's for what you did, an answer, or a question back.",
         "They read both at once, so never say the same thing in both. If the answer is just a sentence (\"it's empty\", \"at 3pm\"), don't call show; reply. If you do call show, the reply adds to it (\"Two left.\") and doesn't describe it.",
         "- If you change something the screen shows, make the real change first, then call show again with the full updated screen. Keep the title, kind and item ids the same.",
         "- The lens goes dark after a while and looking up wakes it. `stay` is how many seconds a screen is lit: about the time it takes to read, 20 if you leave it out.",
         "- Set `ongoing` only if they'll look at it again while doing something (shopping, cooking, packing). It then comes back on every look up until it's finished. Steps have it already. Leave it off for answers, charts and agendas. When they say they're done with it, call mcp__glasses__home.",
-        "- They only talk; they can't tap or scroll. Number things they might pick from.",
-        "- Lists, steps, long text and agendas page by themselves when they say \"more\", \"next\" or \"back\". If \"more\" reaches you, the screen had no more pages: show the next part, or more detail, whichever fits.",
+        "- Number things they might pick from.",
+        "- Lists, steps, long text and agendas page by themselves when they swipe or say \"more\", \"next\" or \"back\", then on into the rest of your reply. If \"more\" reaches you, they've seen all of it: show the next part, or more detail, whichever fits.",
         config.tasksDir && `- Their tasks are lines under a "### YYYY-MM-DD" heading in ${config.tasksDir}/YYYY-MM.md, top first. Home shows only today's heading. Today's tasks go there as "- [ ] Task"; finished ones become "- [x]"; ones for a later day become an all-day event on their personal calendar.`,
         "- Before you buy anything, message anyone else or delete something, call show with kind confirm and the exact details: for a message, who it's to in the title and every word of it in the body. Then stop and wait for a clear yes in their next message. Do exactly what was shown; if anything changes, show it again and ask again. No answer means no. Once it's done or dropped, call mcp__glasses__home.",
         "- For anything about their meetings, check the calendar of every account list_accounts returns, not just one or two.",
-        "- Reply line: plain text, no markdown. Aim for under 100 characters; longer replies take over the main screen.",
+        "- Chat is plain text, no markdown. Say what's worth saying, as long as that takes. Lead with the point: the first 90 characters or so are what they see without scrolling.",
         "- Speech is transcribed, so allow for misheard words. \"The second one\" refers to the numbering above.",
         "- Be quick: only read the files you need.",
       ].filter((l) => typeof l === "string").join("\n");
@@ -344,13 +369,12 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       const changed = state.screen !== before && state.screen;
       if (side) turns.push({ at: Date.now(), text, reply }); // their own session already has the rest
       if (turns.length > 5) turns.shift();
-      if (changed || reply.length <= NOTE_MAX) say(reply.slice(0, NOTE_MAX) || (changed ? "" : "Done."));
-      else await setScreen({ title: "", body: reply, stay: Math.min(90, 10 + reply.length / 15) });
+      if (reply || !changed) answer(reply || "Done.");
       home.refresh(); // the turn may have changed a meeting or a task
       return changed ? [reply, screenToText(state.screen)].filter(Boolean).join("\n\n") : reply || "Done.";
     } catch (e) {
       log(`GLASSES ERROR: ${e.message}`);
-      say("Something went wrong. Try again.");
+      answer("Something went wrong. Try again.");
       throw e;
     } finally {
       bump({ pending: state.pending - 1, done: Math.max(state.done, turn) });
@@ -414,7 +438,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
     if (localCommand(text) === "hide") return obey(text), json(res, 200, { text, end: true });
     const turn = ++issued;
     json(res, 202, { text, turn });
-    if (obey(text, req.headers["x-showing"]) !== null) return bump({ done: Math.max(state.done, turn) });
+    if (obey(text, req.headers["x-showing"], req.headers["x-chat"]) !== null) return bump({ done: Math.max(state.done, turn) });
     askInBackground(text, { turn, showing: req.headers["x-showing"], source: "voice", more: req.headers["x-more"] === "1" });
   }
 
@@ -425,9 +449,9 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       clearTimeout(timer);
       waiters.delete(send);
       lastPollAt = Date.now();
-      const { rev, done, screen, keep, hides, note, noteId, heard, doing, tilt, presses, pressedAt } = state;
+      const { rev, done, screen, keep, hides, note, noteId, reply, chat, heard, doing, tilt, presses, pressedAt } = state;
       json(res, 200, {
-        rev, done, keep, hides, note, noteId, heard, doing, tilt, screen, presses, alerts: alerts.forLens(),
+        rev, done, keep, hides, note, noteId, chat, heard, doing, tilt, screen, presses, remark: note !== reply, alerts: alerts.forLens(),
         pressAge: Date.now() - pressedAt,
         screenAge: Date.now() - state.screenAt, home: home.get(), thinking: state.pending > 0,
       });
@@ -524,7 +548,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         const text = String(JSON.parse(await readBody(req, MAX_JSON)).text || "").trim();
         if (!text) return json(res, 400, { error: "no text" });
         json(res, 202, { ok: true });
-        return obey(text, req.headers["x-showing"]) ?? askInBackground(text, { showing: req.headers["x-showing"], source: "typed" });
+        return obey(text, req.headers["x-showing"], req.headers["x-chat"]) ?? askInBackground(text, { showing: req.headers["x-showing"], source: "typed" });
       }
       case "POST /glasses/audio":
         return audio(req, res);
@@ -547,7 +571,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         return json(res, 200, { ok: true });
       case "POST /glasses/page": {
         const { to } = JSON.parse(await readBody(req, 1024));
-        if (["next", "back"].includes(to) && pageCount(state.screen) > 1) obey(to);
+        if (["next", "back"].includes(to)) scroll(to === "next", req.headers["x-showing"], req.headers["x-chat"]);
         return json(res, 200, { ok: true });
       }
       case "POST /glasses/battery": {

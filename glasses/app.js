@@ -1,5 +1,5 @@
 import { waitForEvenAppBridge, OsEventTypeList as Ev } from "@evenrealities/even_hub_sdk";
-import { recall, textPage, strip, alertLines, takeovers, timerLabel, inMeeting, DEFAULT_STAY_S } from "./view.js";
+import { recall, textPage, chatStart, chatScreen, strip, alertLines, takeovers, timerLabel, inMeeting, DEFAULT_STAY_S } from "./view.js";
 import { tiles, hasCorner, mirror, TILES, W, H } from "./draw.js";
 import { createEars } from "./ears.js";
 import { createLook } from "./look.js";
@@ -9,8 +9,9 @@ import { createWear } from "./wear.js";
 const token = new URLSearchParams(location.search).get("t") || "";
 const MAX_TALK_MS = 120_000;
 const DEAD_MIC_MS = 10_000;
-const FORGET_NOTE_MS = 5 * 60_000;
-const NOTE_MS = 30_000; // on a screen that stays lit
+const NOTE_KEPT_LIT_MS = 30_000; // on a screen that never goes dark
+const REMARK_MS = 6000; // "Cleared." and the like
+const CHAT_LIT_MS = 30_000; // a page of a reply
 const NOTE_OVER_ALERT_MS = 10_000; // a reply gives way to something that needs them
 const ALERT_MS = 10_000; // how long that shows over a screen that isn't home
 const WORK_LIT_MS = 15_000; // work longer than this goes on in the dark
@@ -20,8 +21,8 @@ const BATTERY_MS = 5 * 60_000;
 const $ = (id) => document.getElementById(id);
 
 // What the Mac last told us, plus what only this app knows
-const hub = { screen: null, keep: false, note: "", noteId: 0, heard: "", doing: "", alerts: {}, home: null, thinking: false, done: 0, hides: 0, tilt: true, presses: 0 };
-const local = { listening: false, offline: false, problem: "", hiddenNote: 0, picture: null };
+const hub = { screen: null, keep: false, note: "", noteId: 0, remark: false, chat: null, heard: "", doing: "", alerts: {}, home: null, thinking: false, done: 0, hides: 0, tilt: true, presses: 0 };
+const local = { listening: false, offline: false, problem: "", hiddenNote: 0, hiddenChat: "", picture: null };
 let bridge = null;
 
 // ── Hub ─────────────────────────────────────────────────────────────────────
@@ -71,6 +72,7 @@ function take(s, first) {
     sleptAt = s.screen ? usedAt + stayMs(s.screen) : 0;
     showing = recall({ ...s, usedAt, sleptAt, now });
     local.hiddenNote = s.noteId;
+    local.hiddenChat = s.chat?.id;
     return wake();
   }
   if (s.presses !== old.presses && s.pressAge < 10_000) press();
@@ -88,13 +90,15 @@ function take(s, first) {
   if (s.noteId !== old.noteId) {
     local.problem = "";
     noteAt = now;
+    noteSeen = 0;
   }
   if (s.screen?.id !== old.screen?.id) {
     showing = s.screen ? "screen" : "home";
     usedAt = now;
     return wake();
   }
-  const news = s.noteId !== old.noteId || s.keep !== old.keep || s.screen?.page !== old.screen?.page;
+  const news = s.noteId !== old.noteId || s.keep !== old.keep || s.screen?.page !== old.screen?.page ||
+    s.chat?.id !== old.chat?.id || s.chat?.page !== old.chat?.page;
   news ? wake() : draw();
 }
 
@@ -107,8 +111,14 @@ async function send(path, opts) {
   }
 }
 
+/** What's in view, so "more" and "that one" mean what they're looking at. */
+const inView = () => ({
+  "x-showing": showing,
+  "x-chat": chatOpen() ? "open" : noteUp() && chatStart(hub.note).rest ? "cut" : "none",
+});
+
 const post = (path, body) =>
-  send(path, { body: JSON.stringify(body), headers: { "content-type": "application/json", "x-showing": showing } });
+  send(path, { body: JSON.stringify(body), headers: { "content-type": "application/json", ...inView() } });
 
 // ── Awake or asleep ─────────────────────────────────────────────────────────
 //
@@ -138,6 +148,7 @@ const onStrip = new Map(); // quiet alerts on the lens now, and for how many sec
 const stayMs = (screen) => (screen?.stay ?? DEFAULT_STAY_S) * 1000;
 const busy = () => talking || local.listening || hub.thinking;
 const noteUp = () => Boolean(hub.note) && hub.noteId !== local.hiddenNote;
+const chatOpen = () => Boolean(hub.chat) && hub.chat.id !== local.hiddenChat;
 
 function wake(looked = false) {
   const now = Date.now();
@@ -147,16 +158,15 @@ function wake(looked = false) {
     glanced = false;
     onStrip.clear();
     showing = recall({ ...hub, usedAt, sleptAt, now });
-    if (now - sleptAt > FORGET_NOTE_MS && hub.noteId === noteAtSleep) local.hiddenNote = hub.noteId;
   }
   if (looked) glanced = true;
   asleep = false;
-  awakeUntil = now + (showing === "screen" ? stayMs(hub.screen) : DEFAULT_STAY_S * 1000);
+  awakeUntil = now + (chatOpen() ? CHAT_LIT_MS : showing === "screen" ? stayMs(hub.screen) : DEFAULT_STAY_S * 1000);
   draw();
 }
 
-let noteAtSleep = 0;
 let noteAt = 0;
+let noteSeen = 0; // seconds it's been up with them looking
 /** Also ends the conversation. If he's still working, the answer lights the lens, with the mic off until they tap. */
 function sleep() {
   if (ears) micOff();
@@ -166,8 +176,8 @@ function sleep() {
   const seen = glanced ? [...onStrip].filter(([, s]) => s >= SEEN_S).map(([id]) => id) : [];
   if (seen.length) call("/glasses/seen", { body: JSON.stringify({ ids: seen }) }).catch(() => {});
   onStrip.clear();
-  if (!asleep && noteUp() && needsThem().length && now - litAt > SEEN_S * 1000) local.hiddenNote = hub.noteId;
-  noteAtSleep = hub.noteId;
+  if (hub.remark || noteSeen >= SEEN_S) local.hiddenNote = hub.noteId; // otherwise it waits for their next look
+  local.hiddenChat = hub.chat?.id;
   local.problem = "";
   asleep = true;
   awakeUntil = needsUntil = 0;
@@ -206,7 +216,6 @@ function updateNeeds(now) {
   if (!needsDue || busy() || cover || (!asleep && noteUp())) return;
   needsDue = false;
   if (!needsThem().length || inMeeting(hub.home, now) || still.checkEvery()) return;
-  if (asleep) local.hiddenNote = hub.noteId;
   needsUntil = now + ALERT_MS;
   wake();
 }
@@ -221,7 +230,7 @@ function tick() {
   updateNeeds(now);
   if (ears && now - heardAt > DEAD_MIC_MS) sendUtterance(); // the mic went silent on us
   if (busy()) noteAt = Math.max(noteAt, now - 5000); // don't pull a reply away mid-conversation
-  const noteFor = needsThem().length ? NOTE_OVER_ALERT_MS : NOTE_MS;
+  const noteFor = hub.remark ? REMARK_MS : needsThem().length ? NOTE_OVER_ALERT_MS : hub.keep ? NOTE_KEPT_LIT_MS : Infinity;
   if (!asleep && noteUp() && now - Math.max(noteAt, litAt) > noteFor) {
     local.hiddenNote = hub.noteId;
     draw();
@@ -230,6 +239,7 @@ function tick() {
   lastTick = now;
   if (asleep) return;
   for (const [id, s] of onStrip) onStrip.set(id, s + 1);
+  if (glanced && !cover && !working() && (noteUp() || chatOpen())) noteSeen++;
   if (cover) {
     awakeUntil = Math.max(awakeUntil, now + 2000);
     if (now - cover.since < 9000 || Math.floor(now / 10_000) !== Math.floor((now - 1000) / 10_000)) draw();
@@ -339,12 +349,13 @@ let retry = null;
 async function wanted() {
   if (asleep) return { page: "blank", texts: { blank: " " }, tiles: [] };
   const now = Date.now();
-  const home = showing === "home" || !hub.screen;
+  const chat = chatOpen();
+  const home = !chat && (showing === "home" || !hub.screen);
   const timer = timerLabel(hub.alerts?.timers, now);
-  const corner = hasCorner(home ? "home" : showing, hub.screen);
+  const corner = !chat && hasCorner(home ? "home" : showing, hub.screen);
   const alerts = home ? alertLines(hub.alerts) : now < needsUntil ? alertLines({ waiting: needsThem() }) : null;
   const s = strip({
-    note: local.problem || (noteUp() && hub.note) || "",
+    note: local.problem || (!chat && noteUp() && hub.note) || "",
     // Until the Mac has the new words, heard and doing are still the last turn's
     ...(hub.thinking ? { heard: hub.heard, doing: hub.doing } : {}),
     thinking: working(), listening: local.listening, held: ears?.held(), offline: local.offline,
@@ -354,6 +365,7 @@ async function wanted() {
   for (const id of onStrip.keys()) if (!quiet.includes(id) && onStrip.get(id) < SEEN_S) onStrip.delete(id);
   for (const id of quiet) if (!onStrip.has(id)) onStrip.set(id, 0);
   const texts = { mark: s.mark, words: s.words };
+  if (!cover && chat) return { page: "text", texts: { ...textPage(chatScreen(hub.chat)), ...texts }, tiles: [] };
   if (!cover && !home && ["text", "list", "review"].includes(hub.screen.kind)) {
     return { page: "text", texts: { ...textPage(hub.screen), ...texts }, tiles: [] };
   }
@@ -540,7 +552,7 @@ async function sendUtterance(paused = false) {
   try {
     const heard = await call("/glasses/audio", {
       body: audio,
-      headers: { "content-type": "application/octet-stream", "x-showing": showing, ...(more ? { "x-more": "1" } : {}) },
+      headers: { "content-type": "application/octet-stream", ...inView(), ...(more ? { "x-more": "1" } : {}) },
     }).finally(() => sending--);
     misses = 0;
     if (heard.end) return endConversation();
@@ -615,7 +627,7 @@ function onEvent(event) {
       return ears.heardSpeech() ? sendUtterance() : draw();
     case Ev.SCROLL_TOP_EVENT:
     case Ev.SCROLL_BOTTOM_EVENT:
-      if (asleep || cover || showing !== "screen") return;
+      if (asleep || cover) return;
       return post("/glasses/page", { to: type === Ev.SCROLL_TOP_EVENT ? "back" : "next" });
     case Ev.FOREGROUND_EXIT_EVENT: // the glasses' own menu closed; we're still up
       tilt = null; // it may have been switched off; the next tick puts it back
