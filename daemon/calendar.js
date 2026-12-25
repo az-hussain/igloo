@@ -14,7 +14,6 @@ import { withSuperhuman } from "../mcp/superhuman.js";
 
 const LINK = /^https:\/\/calendar\.google\.com\/calendar\/ical\/([^/]+)\/private-[^/]+\/basic\.ics$/;
 const MAX_REPEATS = 20_000; // a daily event for fifty years
-const FRESH_MS = 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 
 /** @returns { email, url }, or null if it isn't one of Google's private calendar links */
@@ -96,15 +95,12 @@ export function parseCalendar(ics, from, to, email = "") {
   return out;
 }
 
-const cache = new Map();
+/** Always read again: a copy kept even a minute hides a change they just made. */
 export async function fetchLink(url) {
-  const had = cache.get(url);
-  if (had && Date.now() - had.at < FRESH_MS) return had.ics;
   const res = await fetch(url, { signal: AbortSignal.timeout(20_000) }).catch(() => null);
   if (!res?.ok) throw new Error(res ? `Google answered ${res.status}` : "couldn't reach Google");
   const ics = await res.text();
   if (!ics.startsWith("BEGIN:VCALENDAR")) throw new Error("that link isn't a calendar");
-  cache.set(url, { at: Date.now(), ics });
   return ics;
 }
 
