@@ -547,18 +547,18 @@ test("ears: held, no pause ends it; let go, a pause does", () => {
   assert.equal(feed(e, 20, 5000), "done@1500");
 });
 
-test("still: put down after two minutes without moving, and a nudge undoes it", () => {
+test("still: put down after half an hour without moving, and a nudge undoes it", () => {
   const s = createStill();
   let t = 0;
   const lie = (ms, jitter = 0.01) => { for (const end = t + ms; t < end; t += 1000) s.read(0.1 + (t % 2000 ? jitter : 0), 0, 0.99, t); return s.checkEvery(); };
   assert.equal(s.checkEvery(), 0);
   assert.equal(lie(10 * MIN, 0.05), 0, "a head is never this still");
-  assert.equal(lie(1.5 * MIN), 0);
-  assert.equal(lie(MIN), 20_000);
-  assert.equal(lie(9 * MIN), 60_000);
+  assert.equal(lie(28 * MIN), 0, "sitting quietly");
+  assert.equal(lie(3 * MIN), 20_000);
+  assert.equal(lie(31 * MIN), 60_000);
   s.touched(t);
   assert.equal(s.checkEvery(), 0);
-  lie(3 * MIN);
+  lie(31 * MIN);
   assert.equal(s.read(0.3, 0, 0.9, t), true);
   assert.equal(s.checkEvery(), 0);
 });

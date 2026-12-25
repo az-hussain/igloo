@@ -1,11 +1,11 @@
 /**
  * Notices glasses nobody is wearing. The glasses only report being taken off
- * when they go in the case, but a head is never perfectly still and a table is.
+ * when they go in the case, but a table stays still far longer than a head does.
  */
 
 const MOVED = 0.03; // g; a real head drifts past this within seconds
-const STILL_MS = 2 * 60_000;
-const VERY_STILL_MS = 10 * 60_000;
+const STILL_MS = 30 * 60_000; // someone sitting quietly can go many minutes without moving that much
+const VERY_STILL_MS = 60 * 60_000;
 
 export function createStill() {
   let from = null;

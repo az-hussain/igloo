@@ -255,13 +255,13 @@ function tick() {
 // ── Power ───────────────────────────────────────────────────────────────────
 //
 // Off their face the lens stays dark and tilt isn't read. Worn, it's read about
-// once a second, faster for a moment to confirm a lift. Put down somewhere, it's
+// twice a second, faster for a moment to confirm a lift. Put down somewhere, it's
 // only checked now and then. The battery level goes to the Mac with what was running since the last report, so drain can be compared.
 
 const wear = createWear();
 let look = createLook();
 let still = createStill();
-const SLOW = 1000;
+const SLOW = 500;
 const QUICK = 200;
 const CHECK_MS = 2500;
 let tilt = null; // how often it's read, 0 when off; null: not known, ask again

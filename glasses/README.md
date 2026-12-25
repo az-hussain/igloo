@@ -14,8 +14,9 @@ in the Even Hub tab. It's voice only.
 QR installs stop when the phone locks; a Beta build is the next step for all-day use.
 
 **Home** shows time to the next meeting, a bar that burns down to it with later meetings
-beside it, and today's open tasks. In the evening it looks ahead to the next day with meetings. Meetings come
-straight from Superhuman (`igloo superhuman` to sign in; no Claude involved). For tasks, set
+beside it, and today's open tasks. In the evening it looks ahead to the next day with meetings. Meetings come from
+Google's private calendar links (`igloo calendar`), which have every event, with Superhuman (`igloo superhuman` to sign in)
+for other calendars and as a fallback. No Claude involved. For tasks, set
 `tasksDir` in `.claude/glasses.json` to a folder of `YYYY-MM.md` files with `### YYYY-MM-DD` headings; only today's
 heading counts, top task first.
 
@@ -69,4 +70,4 @@ The app reports the battery level whenever it changes, and every five minutes, t
 
 Ten seconds after the glasses come off, or go in the case, the lens goes dark and tilt isn't read. Meeting warnings go out as texts until they're back on.
 
-Off the face but not in the case, the glasses still say they're worn. So after two minutes without any movement, tilt is only checked every 20 seconds, and every minute after ten.
+Off the face but not in the case, the glasses still say they're worn. So after half an hour without any movement, tilt is only checked every 20 seconds, and every minute after an hour.

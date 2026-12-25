@@ -22,6 +22,7 @@ import crypto from "node:crypto";
 import { normalizeScreen, screenToText, renderHtml } from "./screens.js";
 import { createHome } from "./home.js";
 import { createAlerts } from "./alerts.js";
+import { readCalendars, calendarText } from "./calendar.js";
 import { forecast } from "./weather.js";
 import { pageCount, homeView, countdown, chatStart, chatScreen } from "../glasses/view.js";
 
@@ -360,7 +361,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         "- Lists, steps, long text and agendas page by themselves when they swipe or say \"more\", \"next\" or \"back\", then on into the rest of your reply. If \"more\" reaches you, they've seen all of it: show the next part, or more detail, whichever fits.",
         config.tasksDir && `- Their tasks are lines under a "### YYYY-MM-DD" heading in ${config.tasksDir}/YYYY-MM.md, top first. Home shows only today's heading. Today's tasks go there as "- [ ] Task"; finished ones become "- [x]"; ones for a later day become an all-day event on their personal calendar.`,
         "- Before you buy anything, message anyone else or delete something, call show with kind confirm and the exact details: for a message, who it's to in the title and every word of it in the body. Then stop and wait for a clear yes in their next message. Do exactly what was shown; if anything changes, show it again and ask again. No answer means no. Once it's done or dropped, call mcp__glasses__home.",
-        "- For anything about their meetings, check the calendar of every account list_accounts returns, not just one or two.",
+        "- To see what's on their calendar, use mcp__glasses__calendar: it has every event on every calendar. Superhuman's own list leaves out flights and bookings, so use Superhuman only to add or change events.",
         "- Chat is plain text, no markdown. Say what's worth saying, as long as that takes. Lead with the point: the first 90 characters or so are what they see without scrolling.",
         "- Speech is transcribed, so allow for misheard words. \"The second one\" refers to the numbering above.",
         "- Be quick: only read the files you need.",
@@ -533,6 +534,18 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         return json(res, 200, { ok: true, showing, open: appOpen() });
       } catch (e) {
         return json(res, 400, { error: e.message });
+      }
+    }
+    if (key === "POST /glasses/calendar") {
+      if (!bearerMatches(req, config.agentToken)) return json(res, 401, { error: "unauthorized" });
+      const { start, end = start } = JSON.parse(await readBody(req, 1024));
+      const [from, to] = [start, end].map((d) => (/^\d{4}-\d\d-\d\d$/.test(d) ? new Date(`${d}T00:00`) : new Date(NaN)));
+      to.setDate(to.getDate() + 1); // through the end of the last day
+      if (!(to > from) || to - from > 100 * 86_400_000) return json(res, 400, { error: "start and end must be YYYY-MM-DD, at most 100 days apart" });
+      try {
+        return json(res, 200, { ok: true, text: calendarText(await readCalendars(igloo, from.getTime(), to.getTime())) });
+      } catch (e) {
+        return json(res, 502, { error: e.message });
       }
     }
     if (!bearerMatches(req, config.token)) return json(res, 401, { error: "unauthorized" });

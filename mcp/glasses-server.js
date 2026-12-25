@@ -26,6 +26,7 @@ async function post(path, body) {
     body: JSON.stringify(body),
   });
   const out = await res.json();
+  if (res.ok && out.text) return { content: [{ type: "text", text: out.text }] };
   const text = !res.ok ? `Not shown: ${out.error}` : out.open ? "Done." : "Saved, but the glasses app isn't open right now.";
   if (out.showing) return { content: [{ type: "text", text: `${text} It shows:\n${out.showing}` }] };
   return { isError: !res.ok, content: [{ type: "text", text }] };
@@ -116,6 +117,13 @@ server.tool(
   "Take a review off the user's glasses once they've answered it, wherever they answered.",
   { title: z.string() },
   (body) => post("review-done", body)
+);
+
+server.tool(
+  "calendar",
+  "Every event on the user's calendars between two days: the way to read their schedule, from texts, routines or the glasses. Superhuman's list leaves out events Google made from emails (flights, movies, restaurants, hotels), so check here before offering to add one. Read only: to change an event, use Superhuman with the id shown, or find it there first.",
+  { start: z.string().describe("First day, YYYY-MM-DD"), end: z.string().optional().describe("Last day, YYYY-MM-DD; leave out for one day") },
+  (body) => post("calendar", body)
 );
 
 await server.connect(new StdioServerTransport());

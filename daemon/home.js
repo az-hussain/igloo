@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { withSuperhuman } from "../mcp/superhuman.js";
+import { readCalendars } from "./calendar.js";
 import { dateKey, headsUp, HEADS_UP_MS } from "../glasses/view.js";
 
 const REFRESH_MS = 90_000;
@@ -54,18 +54,8 @@ export function tidyEvents(raw) {
 }
 
 async function fetchEvents(igloo, now) {
-  const at = (days) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);
-  const range = { start_date: at(0).toISOString(), end_date: new Date(at(DAYS_AHEAD) - 1000).toISOString(), max_results: 100 };
-  return withSuperhuman(igloo, async (call) => {
-    const { accounts } = await call("list_accounts");
-    const lists = await Promise.all(accounts.map(async ({ accountEmail: acting_email }) => {
-      const { calendars } = await call("list_calendars", { acting_email });
-      const wanted = calendars.filter((c) => !c.calendar_id.includes("#holiday@"));
-      const found = await Promise.all(wanted.map((c) => call("list_calendar_events", { acting_email, calendar_id: c.calendar_id, ...range })));
-      return found.flatMap((f) => f.events);
-    }));
-    return tidyEvents(lists.flat());
-  });
+  const at = (days) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + days).getTime();
+  return tidyEvents((await readCalendars(igloo, at(0), at(DAYS_AHEAD))).events);
 }
 
 /**

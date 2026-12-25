@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@evenrealities/even_hub_sdk": "^0.0.16",
-    "croner": "^10.0.0"
+    "croner": "^10.0.0",
+    "ical.js": "^2.2.1"
   }
 }

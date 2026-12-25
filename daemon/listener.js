@@ -339,7 +339,7 @@ function glassesArgs() {
     },
   };
   // `=` form: both flags are variadic and would otherwise swallow the prompt
-  return [`--mcp-config=${JSON.stringify(mcp)}`, "--allowedTools=mcp__glasses__show,mcp__glasses__home,mcp__glasses__nudge,mcp__glasses__review,mcp__glasses__review_done"];
+  return [`--mcp-config=${JSON.stringify(mcp)}`, "--allowedTools=mcp__glasses__show,mcp__glasses__home,mcp__glasses__nudge,mcp__glasses__review,mcp__glasses__review_done,mcp__glasses__calendar"];
 }
 
 function dispatchGlasses(sessionKey, prompt, onTool = () => {}) {
