@@ -11,7 +11,14 @@ Served by the daemon (`daemon/glasses.js`) on `127.0.0.1:8790`. No build step.
 
 **Lens app**: `npx @evenrealities/evenhub-cli qr --url "<app address>"`, then Scan QR
 in the Even Hub tab. It's voice only.
-QR installs stop when the phone locks; a Beta build is the next step for all-day use.
+A QR install can stop when the phone locks, so for all-day use install it from Even Hub:
+
+    igloo glasses-build --url https://<your host> --version 1.0.0 --out <folder>
+
+It prints the upload commands. Promote the build to beta and add yourself as a tester (accept the emailed
+invitation), then on the phone: Even app > Me > Beta tester > Install. The build has no token in it. The first time,
+paste the token, or the whole `/app/?t=` address, into the app's page on the phone. The build carries its own copy
+of `glasses/`, so changes there need a new version; changes on the Mac don't.
 
 **Home** shows time to the next meeting, a bar that burns down to it with later meetings
 beside it, and today's open tasks. In the evening it looks ahead to the next day with meetings. Meetings come from
@@ -74,8 +81,10 @@ A quick tunnel gets a new address each time it starts; use a named tunnel to kee
 
 ## Battery
 
-The app reports the battery level whenever it changes, and every five minutes, to `daemon/battery.log` in the agent's home. Each line has the seconds since the last one that the app ran (`allS`), the lens was lit (`litS`), the mic was on (`micS`) and tilt was read (`tiltS`), and how many readings came in (`reads`). `still` is 0 while they may be worn, otherwise the seconds between checks. Say "turn off look up" or "turn on look up" to compare.
+The app reports the battery level whenever it changes, and every five minutes, to `daemon/battery.log` in the agent's home. Each line has the seconds since the last one that the app ran (`allS`), the lens was lit (`litS`), the mic was on (`micS`) and tilt was read (`tiltS`), and how many readings came in (`reads`). Say "turn off look up" or "turn on look up" to compare.
 
-Ten seconds after the glasses come off, or go in the case, the lens goes dark and tilt isn't read. Meeting warnings go out as texts until they're back on.
+Ten seconds after the glasses go in the case, the lens goes dark and tilt isn't read. Meeting warnings go out as texts until they're out again.
 
-Off the face but not in the case, the glasses still say they're worn. So after half an hour without any movement, tilt is only checked every 20 seconds, and every minute after an hour.
+The glasses' own "not worn" is often wrong, so it's logged but not used. After half an hour without any movement they may be on a table, so meeting warnings show on the lens and go out as texts too.
+
+Tilt readings sometimes stop coming. After 5 seconds without one the app switches them off and on again, less often if that doesn't help, and logs a `GLASSES STALL` line once they're back: how long it was, how many restarts, whether the last one seems to have `helped`, and the longest the phone had paused the whole app (`frozenMs`).

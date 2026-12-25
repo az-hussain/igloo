@@ -29,6 +29,9 @@ import { pageCount, homeView, countdown, chatStart, chatScreen } from "../glasse
 const REPLY_DEADLINE_MS = 45_000; // Even waits at least 15s; its real limit is undocumented, hang-ups are logged
 const LONG_POLL_MS = 25_000;
 const APP_ACTIVE_MS = 40_000; // app polled this recently => the lens will show late results
+/** The lens app, in glasses/. `igloo glasses-build` packs the same files. */
+export const APP_MODULES = ["app", "view", "draw", "ink", "charts", "ears", "flow", "look", "still", "wear"];
+
 const MAX_JSON = 64 * 1024;
 const MAX_AUDIO = 4 * 1024 * 1024 + 64 * 1024; // ~2 min of 16kHz s16le mono
 const GOODBYE = /^(ok(ay)?|alright|no)?\s*(that'?s (all|it)( for now)?|stop( listening)?|never ?mind|(thanks|thank you)( atlas)?|(good)?bye)$/;
@@ -428,9 +431,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
 
   const APP_FILES = {
     "/app/": ["glasses/index.html", "text/html; charset=utf-8"],
-    ...Object.fromEntries(["app", "view", "draw", "ink", "charts", "ears", "look", "still", "wear"].map(
-      (f) => [`/app/${f}.js`, [`glasses/${f}.js`, "text/javascript; charset=utf-8"]]
-    )),
+    ...Object.fromEntries(APP_MODULES.map((f) => [`/app/${f}.js`, [`glasses/${f}.js`, "text/javascript; charset=utf-8"]])),
     "/app/sdk.js": [
       "daemon/node_modules/@evenrealities/even_hub_sdk/dist/index.js",
       "text/javascript; charset=utf-8",
@@ -446,6 +447,18 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
   async function route(req, res) {
     const url = new URL(req.url, "http://localhost");
     const key = `${req.method} ${url.pathname}`;
+
+    // Installed from Even Hub, the app calls from another origin. Every route needs a token
+    // in a header or the address and none use cookies, so any origin may ask.
+    res.setHeader("access-control-allow-origin", "*");
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "access-control-allow-methods": "GET, POST",
+        "access-control-allow-headers": "authorization, content-type, x-showing, x-chat, x-more",
+        "access-control-max-age": "86400",
+      });
+      return res.end();
+    }
 
     if (req.method === "GET" && APP_FILES[url.pathname]) {
       const [file, type] = APP_FILES[url.pathname];
@@ -551,10 +564,14 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
         const b = JSON.parse(await readBody(req, 1024));
         const entry = { at: new Date().toISOString() };
         for (const k of ["level", "worn", "inCase", "charging", "off", "tilt"]) if (["number", "boolean"].includes(typeof b[k])) entry[k] = b[k];
-        if (typeof b.still === "number") entry.still = b.still;
         entry.reads = Math.round(Number(b.used?.reads) || 0);
         for (const k of ["all", "lit", "mic", "tilt"]) entry[`${k}S`] = Math.round(Number(b.used?.[k]) || 0);
         if (igloo) appendFileSync(resolve(igloo, "daemon/battery.log"), JSON.stringify(entry) + "\n");
+        return json(res, 200, { ok: true });
+      }
+      case "POST /glasses/stall": {
+        const s = JSON.parse(await readBody(req, 1024));
+        log(`GLASSES STALL: ${JSON.stringify({ ms: Number(s.ms), tries: Number(s.tries), helped: s.helped === true, frozenMs: Number(s.frozenMs) })}`);
         return json(res, 200, { ok: true });
       }
       case "POST /glasses/look": {

@@ -10,6 +10,7 @@ import { normalizeScreen, screenToText } from "./screens.js";
 import { readTasks, tidyEvents, createHome } from "./home.js";
 import { createEars } from "../glasses/ears.js";
 import { createLook } from "../glasses/look.js";
+import { createFlow } from "../glasses/flow.js";
 import { createStill } from "../glasses/still.js";
 import { tidyForecast, headline } from "./weather.js";
 import { createAlerts } from "./alerts.js";
@@ -442,35 +443,64 @@ test("ears: silence, a bump and steady noise all time out as quiet", () => {
   assert.match(feed(street, 300, 20000), /^quiet/);
 });
 
-test("off their face: only after a pause, only if worn has been reported, never from an empty report", () => {
+test("put away: only the case counts, after a pause, and never from an empty report", () => {
   const w = createWear();
   const s = (o) => ({ connectType: "connected", batteryLevel: 80, isWearing: false, isInCase: false, isCharging: false, ...o });
-  w.update(s(), 1000);
-  assert.equal(w.off(99_000), false, "never said worn, so not worn means nothing");
-  w.update(s({ isWearing: true }), 100_000);
-  w.update(s({ batteryLevel: 0 }), 101_000);
-  w.update(s({ connectType: "connecting" }), 101_000);
+  w.update(s({ isWearing: true }), 1000);
+  w.update(s(), 2000);
+  assert.equal(w.off(99_000), false, "worn, then not worn, means nothing");
+  w.update(s({ batteryLevel: 0, isInCase: true }), 100_000);
+  w.update(s({ connectType: "connecting", isInCase: true }), 100_000);
   assert.equal(w.off(200_000), false);
-  w.update(s(), 200_000);
+  w.update(s({ isInCase: true }), 200_000);
   assert.equal(w.off(205_000), false);
-  w.update(s({ batteryLevel: 79 }), 206_000);
+  w.update(s({ isInCase: true, batteryLevel: 79 }), 206_000);
   assert.equal(w.off(210_000), true, "a later report doesn't restart the wait");
   w.used();
-  w.update(s(), 211_000);
   assert.equal(w.off(300_000), false, "a tap wins");
   w.update(s({ isInCase: true }), 300_000);
-  assert.equal(w.off(310_000), true);
-  w.update(s({ isWearing: true }), 311_000);
+  w.update(s(), 311_000);
   assert.equal(w.off(311_000), false);
+});
+
+test("flow: readings that dry up are restarted, less often if it doesn't help, and the stall is described", () => {
+  const f = createFlow(0);
+  let t = 0;
+  const run = (ms) => { const at = []; for (const end = t + ms; t < end;) if (f.stuck((t += 1000))) at.push(t / 1000); return at; };
+  for (; t < 60_000; t += 500) assert.deepEqual([f.read(t), f.stuck(t)], [null, false]);
+  f.read(t);
+  const from = t / 1000;
+  const tries = run(80_000).map((s) => Math.round(s - from));
+  assert.deepEqual(tries, [5, 15, 35, 75]);
+  assert.deepEqual(f.read(t), { ms: 80_000, tries: 4, helped: false, frozenMs: 1500 });
+  assert.deepEqual(run(4000), []);
+  assert.deepEqual(run(1000).length, 1);
+  assert.equal(f.read(t + 500).helped, true);
+  // The phone paused the whole app: the readings get a moment before they're blamed
+  t += 600_000;
+  assert.equal(f.stuck(t), false);
+  assert.equal(f.read(t + 100).frozenMs, 600_000);
+});
+
+test("installed from Even Hub, the app can call from its own origin, but only with the token", async () => {
+  const g = createGlasses({ config: { port: 0, owner: "azhar", token: "t", agentToken: "a" }, runTurn: async () => "", textOwner() {}, recentTexts: async () => "", log() {} });
+  await new Promise((ok) => g.server.listen(0, "127.0.0.1", ok));
+  const at = `http://127.0.0.1:${g.server.address().port}/glasses/state?rev=0`;
+  const asked = await fetch(at, { method: "OPTIONS" });
+  assert.equal(asked.status, 204);
+  assert.match(asked.headers.get("access-control-allow-headers"), /authorization.*x-showing.*x-chat.*x-more/);
+  const refused = await fetch(at);
+  assert.deepEqual([refused.status, refused.headers.get("access-control-allow-origin")], [401, "*"]);
+  g.server.close();
 });
 
 test("battery reports are logged, and look up can be switched by voice", async () => {
   const dir = mkdtempSync(join(tmpdir(), "igloo-"));
   mkdirSync(join(dir, "daemon"));
   const api = await hub(async () => "asked", undefined, dir);
-  assert.equal((await api("/glasses/battery", { level: 80, worn: true, off: false, tilt: true, still: 20, evil: "x", used: { reads: 12.2, all: 300.4, lit: 20, mic: 3, tilt: 300 } })).status, 200);
+  assert.equal((await api("/glasses/battery", { level: 80, worn: true, off: false, tilt: true, evil: "x", used: { reads: 12.2, all: 300.4, lit: 20, mic: 3, tilt: 300 } })).status, 200);
   const { at, ...entry } = JSON.parse(readFileSync(join(dir, "daemon/battery.log"), "utf8"));
-  assert.deepEqual(entry, { level: 80, worn: true, off: false, tilt: true, still: 20, reads: 12, allS: 300, litS: 20, micS: 3, tiltS: 300 });
+  assert.deepEqual(entry, { level: 80, worn: true, off: false, tilt: true, reads: 12, allS: 300, litS: 20, micS: 3, tiltS: 300 });
   for (const [t, want] of [["Turn off look up.", "tilt off"], ["Turn look up on", "tilt on"], ["tilt off", "tilt off"], ["Turn on tilt detection", "tilt on"],
     ["look up the weather", null], ["look up", null], ["turn off the lights", null]]) assert.equal(localCommand(t), want, t);
   await api("/v1/chat/completions", say("turn off look up"));
@@ -551,17 +581,16 @@ test("ears: held, no pause ends it; let go, a pause does", () => {
 test("still: put down after half an hour without moving, and a nudge undoes it", () => {
   const s = createStill();
   let t = 0;
-  const lie = (ms, jitter = 0.01) => { for (const end = t + ms; t < end; t += 1000) s.read(0.1 + (t % 2000 ? jitter : 0), 0, 0.99, t); return s.checkEvery(); };
-  assert.equal(s.checkEvery(), 0);
-  assert.equal(lie(10 * MIN, 0.05), 0, "a head is never this still");
-  assert.equal(lie(28 * MIN), 0, "sitting quietly");
-  assert.equal(lie(3 * MIN), 20_000);
-  assert.equal(lie(31 * MIN), 60_000);
+  const lie = (ms, jitter = 0.01) => { for (const end = t + ms; t < end; t += 1000) s.read(0.1 + (t % 2000 ? jitter : 0), 0, 0.99, t); return s.putDown(); };
+  assert.equal(s.putDown(), false);
+  assert.equal(lie(40 * MIN, 0.05), false, "a head is never this still");
+  assert.equal(lie(28 * MIN), false, "sitting quietly");
+  assert.equal(lie(3 * MIN), true);
   s.touched(t);
-  assert.equal(s.checkEvery(), 0);
+  assert.equal(s.putDown(), false);
   lie(31 * MIN);
-  assert.equal(s.read(0.3, 0, 0.9, t), true);
-  assert.equal(s.checkEvery(), 0);
+  s.read(0.3, 0, 0.9, t);
+  assert.equal(s.putDown(), false);
 });
 
 test("a circle only ever means the mic is on", () => {

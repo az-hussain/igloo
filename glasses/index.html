@@ -14,6 +14,7 @@
   form { display: flex; gap: 8px; }
   input, button { font: inherit; padding: 12px; border: 0; border-radius: 10px; }
   input { flex: 1; min-width: 0; background: #2a2a2a; color: inherit; }
+  [hidden] { display: none !important; }
   button { background: #3ddc84; color: #06210f; }
 </style>
 <script type="importmap">{ "imports": { "@evenrealities/even_hub_sdk": "./sdk.js" } }</script>
@@ -24,6 +25,11 @@
   <input id="text" placeholder="Ask Atlas" aria-label="Ask Atlas" autocomplete="off">
   <button>Send</button>
 </form>
+<form id="pair" hidden>
+  <input id="token" type="password" placeholder="Paste your access code" aria-label="Access code" autocomplete="off">
+  <button>Pair</button>
+</form>
+<p id="pairing" role="status"></p>
 <script type="module" src="./app.js"></script>
 </body>
 </html>

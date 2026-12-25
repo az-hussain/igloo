@@ -2,11 +2,15 @@ import { waitForEvenAppBridge, OsEventTypeList as Ev } from "@evenrealities/even
 import { recall, textPage, chatStart, chatScreen, strip, alertLines, takeovers, timerLabel, restLabel, inMeeting, DEFAULT_STAY_S } from "./view.js";
 import { tiles, hasCorner, mirror, TILES, W, H } from "./draw.js";
 import { createEars } from "./ears.js";
+import { createFlow } from "./flow.js";
 import { createLook } from "./look.js";
 import { createStill } from "./still.js";
 import { createWear } from "./wear.js";
 
-const token = new URLSearchParams(location.search).get("t") || "";
+// Installed from Even Hub, the page is on the phone and the Mac is elsewhere. Its
+// token is never in the build: they paste it once and the Even app keeps it.
+const host = document.querySelector('meta[name="host"]')?.content ?? "";
+let token = new URLSearchParams(location.search).get("t") || "";
 const MAX_TALK_MS = 120_000;
 const DEAD_MIC_MS = 10_000;
 const NOTE_KEPT_LIT_MS = 30_000; // on a screen that never goes dark
@@ -28,7 +32,7 @@ let bridge = null;
 // ── Hub ─────────────────────────────────────────────────────────────────────
 
 async function call(path, { body, headers = {}, method = "POST", timeout = 35_000, raw = false } = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(host + path, {
     method,
     body,
     headers: { authorization: `Bearer ${token}`, ...headers },
@@ -55,7 +59,15 @@ async function sync() {
       listenAgain();
     } catch (e) {
       local.offline = true;
-      if (e.status === 401) local.problem = "Not paired: wrong or missing token";
+      if (e.status === 401) {
+        local.problem = "Not paired: open Atlas on your phone";
+        if (host) {
+          draw();
+          await askForToken();
+          local.problem = "";
+          continue;
+        }
+      }
       draw();
       await new Promise((r) => setTimeout(r, 2000));
     }
@@ -200,7 +212,7 @@ function updateCover(now, off) {
     cover = null;
     draw();
   }
-  // Off their face, leave it unconfirmed so the Mac sends a text instead
+  // In the case, leave it unconfirmed so the Mac sends a text instead
   if (off) return;
   const due = takeovers(hub.home, hub.alerts?.timers, now).find((t) => !covered.has(t.key));
   if (!due || due.key === cover?.key || (cover && cover.kind === "meeting")) return;
@@ -215,7 +227,7 @@ function updateNeeds(now) {
   }
   if (!needsDue || busy() || cover || (!asleep && noteUp())) return;
   needsDue = false;
-  if (!needsThem().length || inMeeting(hub.home, now) || still.checkEvery()) return;
+  if (!needsThem().length || inMeeting(hub.home, now)) return;
   needsUntil = now + ALERT_MS;
   wake();
 }
@@ -229,7 +241,7 @@ function updateRest(now) {
   restedFor = id;
   if (now - restUntil > REST_LATE_MS || local.listening || cover) return;
   wake();
-  if (asleep) return; // not wearing them
+  if (asleep) return; // in the case
   showing = "screen";
   draw();
 }
@@ -269,19 +281,19 @@ function tick() {
 
 // ── Power ───────────────────────────────────────────────────────────────────
 //
-// Off their face the lens stays dark and tilt isn't read. Worn, it's read about
-// twice a second, faster for a moment to confirm a lift. Put down somewhere, it's
-// only checked now and then. The battery level goes to the Mac with what was running since the last report, so drain can be compared.
+// In the case the lens stays dark and tilt isn't read. Otherwise it's read about
+// twice a second, faster for a moment to confirm a lift. Pausing it saved no
+// battery and missed real looks, and the readings may help keep the app running
+// with the phone locked. The battery level goes to the Mac with what was running since the last report, so drain can be compared.
 
 const wear = createWear();
 let look = createLook();
-let still = createStill();
+const still = createStill();
+let flow = createFlow();
 const SLOW = 500;
 const QUICK = 200;
-const CHECK_MS = 2500;
 let tilt = null; // how often it's read, 0 when off; null: not known, ask again
 let quickUntil = 0;
-let checkedAt = 0;
 let settingTilt = false;
 let wasOff = false;
 let used = { lit: 0, mic: 0, tilt: 0, all: 0, reads: 0 }; // seconds, and tilt readings
@@ -303,10 +315,8 @@ function power(now, off) {
   }
   wasOff = off;
   const allowed = !off && hub.tilt !== false;
-  if (!allowed) still = createStill(); // not watching, so nothing to go on
-  const gap = still.checkEvery();
-  if (gap && now - checkedAt >= gap) checkedAt = now;
-  setTilt(!allowed || (gap && now - checkedAt > CHECK_MS) ? 0 : now < quickUntil ? QUICK : SLOW);
+  if (allowed && tilt && flow.stuck(now)) restartTilt();
+  else setTilt(!allowed ? 0 : now < quickUntil ? QUICK : SLOW);
   reportBattery(now, off);
 }
 
@@ -315,13 +325,23 @@ async function setTilt(pace) {
   settingTilt = true;
   if (await tell(bridge.imuControl(pace > 0, pace || SLOW))) {
     if (!tilt) look = createLook(); // the old resting tilt means nothing now
+    if (tilt === 0) flow = createFlow(); // it was off on purpose
     tilt = pace;
   }
   settingTilt = false;
 }
 
+/** Readings stopped coming: switch them off, and the next tick puts them back on. */
+async function restartTilt() {
+  if (!bridge || settingTilt) return;
+  settingTilt = true;
+  await tell(bridge.imuControl(false, SLOW));
+  tilt = null;
+  settingTilt = false;
+}
+
 async function reportBattery(now, off) {
-  const status = { ...wear.status(), off, tilt: hub.tilt !== false, still: still.checkEvery() / 1000 };
+  const status = { ...wear.status(), off, tilt: hub.tilt !== false };
   const key = JSON.stringify(status);
   if (status.level === undefined || reporting || (key === reported && now - reportedAt < BATTERY_MS)) return;
   reporting = true;
@@ -407,7 +427,7 @@ async function draw() {
       const up = cover;
       if (bridge) ok = await push(want);
       // Tell the Mac it's really on the lens of someone wearing it; otherwise it sends a text too
-      if (bridge && ok && up && !up.confirmed && !dirty && !still.checkEvery()) {
+      if (bridge && ok && up && !up.confirmed && !dirty && !still.putDown()) {
         up.confirmed = true;
         call("/glasses/warned", { body: JSON.stringify({ key: up.key }) }).catch(() => (up.confirmed = false));
       }
@@ -653,6 +673,8 @@ function onEvent(event) {
       const { x = 0, y = 0, z = 0 } = input.imuData ?? {};
       used.reads++;
       still.read(x, y, z);
+      const stall = flow.read();
+      if (stall) call("/glasses/stall", { body: JSON.stringify(stall) }).catch(() => {});
       const lifted = look(x, y, z);
       if (!lifted || wear.off()) return;
       if (lifted === "maybe") {
@@ -690,6 +712,36 @@ function onEvent(event) {
   }
 }
 
+// ── Pairing ─────────────────────────────────────────────────────────────────
+
+const TOKEN_KEY = "token";
+
+/** Ask on the phone until a pasted token works. The whole app address is fine too. */
+function askForToken() {
+  $("pair").hidden = false;
+  $("say").hidden = true;
+  return new Promise((done) => {
+    $("pair").onsubmit = async (e) => {
+      e.preventDefault();
+      const pasted = $("token").value.trim();
+      token = /[?&]t=([^&#]+)/.exec(pasted)?.[1] ?? pasted;
+      $("pairing").textContent = "Checking…";
+      try {
+        await call("/glasses/state?rev=0", { method: "GET" });
+      } catch (err) {
+        $("pairing").textContent = err.status === 401 ? "That isn't the right code." : "Couldn't reach the Mac.";
+        return;
+      }
+      const kept = await bridge.setLocalStorage(TOKEN_KEY, token).catch(() => false);
+      if (!kept) console.error("token was not saved; it will be asked for again");
+      $("token").value = $("pairing").textContent = "";
+      $("pair").hidden = true;
+      $("say").hidden = false;
+      done();
+    };
+  });
+}
+
 // ── Start ───────────────────────────────────────────────────────────────────
 
 $("lens").prepend(mirror());
@@ -701,7 +753,7 @@ $("say").addEventListener("submit", (e) => {
   post("/glasses/say", { text });
 });
 
-sync(); // the phone page works even before the glasses connect
+if (!host) sync(); // the phone page works even before the glasses connect
 setInterval(tick, 1000);
 
 const b = await waitForEvenAppBridge();
@@ -714,6 +766,10 @@ if (result !== 0) console.error(`lens page was not created: ${result}`);
 shown = { page: "blank", texts: { blank: " " }, tiles: [] };
 bridge = b;
 b.onEvenHubEvent(onEvent);
+if (host) {
+  token = (await b.getLocalStorage(TOKEN_KEY).catch(() => "")) || "";
+  sync();
+}
 let glassesSn = "";
 b.onDeviceStatusChanged((s) => {
   if (!glassesSn || !s.sn || s.sn === glassesSn) wear.update(s); // a ring reports here too

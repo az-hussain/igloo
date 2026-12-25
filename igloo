@@ -126,6 +126,7 @@ usage() {
     echo "  status    Show daemon status"
     echo "  logs      Tail daemon logs"
     echo "  glasses   Set up Even G2 glasses and print pairing details"
+    echo "  glasses-build  Pack the glasses app for Even Hub"
     echo "  calendar  Save private Google Calendar links, so every event is seen"
     echo "  workouts  Workout log: save sets, look up past ones"
     echo "  superhuman  Connect Superhuman, for live meetings on the glasses"
@@ -622,6 +623,7 @@ case "${1:-}" in
     setup)   do_setup ;;
     upgrade) do_upgrade ;;
     glasses) shift; IGLOO_HOME="$IGLOO_HOME" node "$CODE_DIR/scripts/glasses.js" "$@" ;;
+    glasses-build) shift; node "$CODE_DIR/scripts/glasses-build.js" "$@" ;;
     calendar) IGLOO_HOME="$IGLOO_HOME" node "$CODE_DIR/scripts/calendar.js" ;;
     workouts) shift; IGLOO_HOME="$IGLOO_HOME" node "$CODE_DIR/scripts/workouts.js" "$@" ;;
     superhuman) IGLOO_HOME="$IGLOO_HOME" node "$CODE_DIR/mcp/superhuman.js" ;;
