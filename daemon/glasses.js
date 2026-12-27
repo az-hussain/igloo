@@ -571,7 +571,7 @@ export function createGlasses({ config, igloo, codeDir, runTurn, textOwner, rece
       }
       case "POST /glasses/stall": {
         const s = JSON.parse(await readBody(req, 1024));
-        log(`GLASSES STALL: ${JSON.stringify({ ms: Number(s.ms), tries: Number(s.tries), helped: s.helped === true, frozenMs: Number(s.frozenMs) })}`);
+        log(`GLASSES STALL: ${JSON.stringify({ ms: Number(s.ms), frozenMs: Number(s.frozenMs) })}`);
         return json(res, 200, { ok: true });
       }
       case "POST /glasses/look": {

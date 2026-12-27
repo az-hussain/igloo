@@ -315,8 +315,8 @@ function power(now, off) {
   }
   wasOff = off;
   const allowed = !off && hub.tilt !== false;
-  if (allowed && tilt && flow.stuck(now)) restartTilt();
-  else setTilt(!allowed ? 0 : now < quickUntil ? QUICK : SLOW);
+  flow.tick(now);
+  setTilt(!allowed ? 0 : now < quickUntil ? QUICK : SLOW);
   reportBattery(now, off);
 }
 
@@ -324,19 +324,13 @@ async function setTilt(pace) {
   if (!bridge || settingTilt || tilt === pace) return;
   settingTilt = true;
   if (await tell(bridge.imuControl(pace > 0, pace || SLOW))) {
-    if (!tilt) look = createLook(); // the old resting tilt means nothing now
-    if (tilt === 0) flow = createFlow(); // it was off on purpose
+    if (tilt === 0) {
+      // It was off on purpose, so the old resting tilt means nothing now
+      look = createLook();
+      flow = createFlow();
+    }
     tilt = pace;
   }
-  settingTilt = false;
-}
-
-/** Readings stopped coming: switch them off, and the next tick puts them back on. */
-async function restartTilt() {
-  if (!bridge || settingTilt) return;
-  settingTilt = true;
-  await tell(bridge.imuControl(false, SLOW));
-  tilt = null;
   settingTilt = false;
 }
 

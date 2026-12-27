@@ -15,6 +15,7 @@ const BACK = 8;
 const SIDEWAYS = 0.5; // leaning further than this, they're in a hand or on their side
 const UPSIDE_DOWN = -0.3;
 const FOLLOW_MS = 1500; // how fast the resting tilt follows a change in posture, up or down
+const PAUSED_MS = 3000; // readings stop while a head is still, so the first one back may already be mid-lift
 const NEW_REST_MS = 20_000; // held this long, it's a new posture, not a glance
 
 export function createLook() {
@@ -43,7 +44,7 @@ export function createLook() {
     }
     if (rise < RISE || tilt < ABOVE_LEVEL) {
       hits = 0;
-      rest += rise * Math.min(1, gap / FOLLOW_MS);
+      if (gap < PAUSED_MS) rest += rise * Math.min(1, gap / FOLLOW_MS);
       return false;
     }
     if (++hits < 2) return "maybe";

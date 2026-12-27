@@ -87,4 +87,4 @@ Ten seconds after the glasses go in the case, the lens goes dark and tilt isn't 
 
 The glasses' own "not worn" is often wrong, so it's logged but not used. After half an hour without any movement they may be on a table, so meeting warnings show on the lens and go out as texts too.
 
-Tilt readings sometimes stop coming. After 5 seconds without one the app switches them off and on again, less often if that doesn't help, and logs a `GLASSES STALL` line once they're back: how long it was, how many restarts, whether the last one seems to have `helped`, and the longest the phone had paused the whole app (`frozenMs`).
+Tilt readings often stop for a while, probably because the glasses pause them while a head is still, and come back on their own. Switching them off and on doesn't help. The resting tilt is kept through a pause, so the lift that ends one still counts. Each pause over 5 seconds logs a `GLASSES STALL` line when it ends: how long it was, and the longest the phone had paused the whole app (`frozenMs`).

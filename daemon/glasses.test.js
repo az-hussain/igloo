@@ -463,23 +463,30 @@ test("put away: only the case counts, after a pause, and never from an empty rep
   assert.equal(w.off(311_000), false);
 });
 
-test("flow: readings that dry up are restarted, less often if it doesn't help, and the stall is described", () => {
+test("flow: a pause in the readings is described once it ends, and whether the phone caused it", () => {
   const f = createFlow(0);
   let t = 0;
-  const run = (ms) => { const at = []; for (const end = t + ms; t < end;) if (f.stuck((t += 1000))) at.push(t / 1000); return at; };
-  for (; t < 60_000; t += 500) assert.deepEqual([f.read(t), f.stuck(t)], [null, false]);
-  f.read(t);
-  const from = t / 1000;
-  const tries = run(80_000).map((s) => Math.round(s - from));
-  assert.deepEqual(tries, [5, 15, 35, 75]);
-  assert.deepEqual(f.read(t), { ms: 80_000, tries: 4, helped: false, frozenMs: 1500 });
-  assert.deepEqual(run(4000), []);
-  assert.deepEqual(run(1000).length, 1);
-  assert.equal(f.read(t + 500).helped, true);
-  // The phone paused the whole app: the readings get a moment before they're blamed
-  t += 600_000;
-  assert.equal(f.stuck(t), false);
-  assert.equal(f.read(t + 100).frozenMs, 600_000);
+  for (; t < 60_000; t += 500) assert.equal((f.tick(t), f.read(t)), null);
+  for (; t < 90_000; t += 1000) f.tick(t);
+  assert.deepEqual(f.read(t), { ms: 30_500, frozenMs: 1000 });
+  assert.equal(f.read(t + 500), null);
+  assert.equal(f.read(t + 600_000).frozenMs, 601_000);
+});
+
+test("look: a lift that ends a pause in the readings still wakes, even if the first one back is halfway up", () => {
+  const at = (deg) => [Math.sin((deg * Math.PI) / 180), 0, Math.cos((deg * Math.PI) / 180)];
+  for (const back of [[20, 45, 45], [45, 45]]) {
+    const look = createLook();
+    let t = 1000;
+    for (; t < 20_000; t += 500) assert.equal(look(...at(0), t), false);
+    t += 10 * 60_000;
+    const seen = back.map((deg) => look(...at(deg), (t += 500)));
+    assert.ok(seen.at(-1).swing > 25, JSON.stringify(seen));
+  }
+  // Coming back lower or level isn't a lift
+  const look = createLook();
+  look(...at(0), 1000);
+  for (let t = 700_000; t < 710_000; t += 500) assert.equal(look(...at(-30), t), false);
 });
 
 test("installed from Even Hub, the app can call from its own origin, but only with the token", async () => {
